@@ -1,0 +1,8 @@
+build/
+*.3dsx
+*.cia
+*.elf
+*.smdh
+*.map
+tests/test_duml
+__pycache__/
