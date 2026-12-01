@@ -93,10 +93,11 @@ makes the robot allocate session state, and ack channel slot 0 must carry the
 | X / R | bridge only: fire gel / IR |
 
 Top screen: HUD. On the stock path that is the stick mask, the offsets being
-sent, and the `48/08` DATA_ANALYSIS float set — read its **spread**, not its value: a
-tilted robot sits at a constant number, motion is that number changing, and
-the rotation set keeps drifting for seconds after the robot stops. On the
-bridge path it is battery / velocity / attitude / gimbal / TOF / ESC / mode.
+sent, and the `48/08` DATA_ANALYSIS position and velocity — **1 Hz**, so read the
+**spread over a phase**, not one sample: a tilted robot sits at a constant number,
+motion is that number changing, and the velocity keeps drifting for seconds after
+the robot stops. On the bridge path it is battery / velocity / attitude / gimbal /
+TOF / ESC / mode.
 Bottom screen: legend + link log.
 
 ## Safety model

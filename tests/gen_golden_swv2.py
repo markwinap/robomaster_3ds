@@ -78,8 +78,8 @@ def main():
         # the exact pair robomaster_web pins as STICK_DRIVE_HEX / STICK_FIRE_HEX,
         # so the TypeScript and C ports are checked against the same bytes
         ('STICK_DRIVE_GATE', {1: 660, 6: -660}, None, False),
-        # the fire button: bit 85, set on 155 of 2322 app stick frames, in 18
-        # runs, against 16 RM/SHOOT_EVENT frames back from the robot
+        # the fire button: bit 85, set on 155 of 2322 app stick frames, in 9
+        # contiguous runs, against 16 RM/SHOOT_EVENT frames back from the robot
         ('STICK_FIRE_AT_REST', {}, None, True),
         ('STICK_FIRE_WHILE_DRIVING', {1: 660, 6: -660}, None, True),
     ]

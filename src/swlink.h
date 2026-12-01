@@ -14,11 +14,14 @@
  * robot, so it is the fallback, not the default.
  *
  * What this path does NOT give you:
- *   - the SDK subject telemetry (battery/velocity/esc/tof...).  The app's
- *     telemetry on this link is VIRTUAL_BUS/DATA_ANALYSIS (48/08), and only its
- *     float set is decoded
- *     here: offsets 27/31 track the two translation axes, 39/43/51/55 the
- *     rotation set, and they drift for seconds after the robot stops.
+ *   - the full SDK subject telemetry (esc/tof/hit/…).  But 10607 alone does
+ *     give closed-loop feedback: VIRTUAL_BUS/DATA_ANALYSIS (48/08) arrives as an
+ *     11-byte frame at ~10 Hz (content not characterised) and a 62-byte frame at
+ *     1 Hz carrying position and velocity as three f32 vectors at payload
+ *     offsets 26, 38 and 50.  Those are decoded here.  The offsets matter: the
+ *     old 27..55 table read noise because the cmd_id byte was counted as
+ *     payload byte 0.  At 1 Hz, judge motion by spread over a phase, never by
+ *     one sample's magnitude — and expect drift for seconds after a stop.
  *   - a gimbal-yaw axis: there is none in the stick frame.  The app turns the
  *     head by rotating the chassis (ch6).
  *
@@ -38,8 +41,18 @@
 
 #define SWLINK_LOG_LINES 6
 
-/* the 48/08 DATA_ANALYSIS float set, in wire order: 27 31 35 39 43 47 51 55 */
-#define SWTEL_FLOATS 8
+/* The 48/08 DATA_ANALYSIS float set, in wire order, as payload offsets: three
+ * 12-byte f32 vectors at 26, 38 and 50 — position (x,y,z), ground velocity,
+ * body velocity.  The z of each is zero on the S1.  Off-by-one here reads
+ * garbage floats: the old 27..55 table came from counting the cmd_id as
+ * payload byte 0.  NOTES/14 §1.10 has the uuid-to-record proof. */
+#define SWTEL_FLOATS 9
+#define SWTEL_POS_X 0
+#define SWTEL_POS_Y 1
+#define SWTEL_VGND_X 3
+#define SWTEL_VGND_Y 4
+#define SWTEL_VBODY_X 6
+#define SWTEL_VBODY_Y 7
 
 typedef enum {
     SW_IDLE,     /* socket closed; START opens it */
@@ -80,8 +93,8 @@ typedef struct {
     int n_tx, n_rx, n_stream, n_frames, n_data;
     float f[SWTEL_FLOATS];
     float fmin[SWTEL_FLOATS], fmax[SWTEL_FLOATS];
-    uint8_t last12[12];    /* the 12-byte 48/08 heartbeat shape, undecoded */
-    int have12;
+    uint8_t last11[11];    /* the 11-byte 48/08 heartbeat shape, undecoded */
+    int have11;
 
     char log[SWLINK_LOG_LINES][72];
     int log_head;

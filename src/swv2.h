@@ -206,7 +206,7 @@ int v2_decode(const uint8_t *buf, int len, v2_frame_t *out);
  * chassis, which is why ch6 is a chassis axis.
  *
  * Bit 85 is the fire button.  In the app capture 155 of 2322 stick frames set
- * it, in 18 runs, and the robot pushed exactly 16 RM/SHOOT_EVENT (0x3f/0x50)
+ * it, in 9 runs, and the robot pushed exactly 16 RM/SHOOT_EVENT (0x3f/0x50)
  * frames back; 141 of the 155 sit on mask 2, and 101 of them have every
  * channel centred, which is what a thumb-only tap looks like.  A drive-only
  * capture has 323 stick frames, zero bit-85, and zero SHOOT_EVENT.  The app

@@ -110,18 +110,21 @@ static void render_top_stock(void) {
         draw_text(4, y, 0.42f, white, "48/08 x%d  spread %.3f",
                   swl.n_data, (double)swlink_translation_spread(&swl));
         y += 15;
-        draw_text(4, y, 0.42f, white, "  lin %+6.3f %+6.3f",
-                  (double)swl.f[0], (double)swl.f[1]);
+        draw_text(4, y, 0.42f, white, "  pos %+6.3f %+6.3f m",
+                  (double)swl.f[SWTEL_POS_X], (double)swl.f[SWTEL_POS_Y]);
         y += 15;
-        draw_text(4, y, 0.42f, dim, "  rot %+6.3f %+6.3f %+6.3f %+6.3f",
-                  (double)swl.f[3], (double)swl.f[4], (double)swl.f[5], (double)swl.f[6]);
+        draw_text(4, y, 0.42f, dim, "  v   %+6.3f %+6.3f m/s",
+                  (double)swl.f[SWTEL_VGND_X], (double)swl.f[SWTEL_VGND_Y]);
         y += 15;
-        if (swl.have12) {
+        draw_text(4, y, 0.42f, dim, "      %+6.3f %+6.3f body",
+                  (double)swl.f[SWTEL_VBODY_X], (double)swl.f[SWTEL_VBODY_Y]);
+        y += 15;
+        if (swl.have11) {
             char hex[40];
             int n = 0;
-            for (int i = 0; i < 12; i++)
-                n += snprintf(hex + n, sizeof(hex) - n, "%02x", swl.last12[i]);
-            draw_text(4, y, 0.42f, dim, "  12B %s", hex);
+            for (int i = 0; i < 11; i++)
+                n += snprintf(hex + n, sizeof(hex) - n, "%02x", swl.last11[i]);
+            draw_text(4, y, 0.42f, dim, "  11B %s", hex);
         }
     } else {
         draw_text(4, y, 0.42f, dim, "48/08 none - Y arms hdvt telemetry");

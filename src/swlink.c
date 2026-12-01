@@ -262,7 +262,11 @@ void swlink_stick(swlink_t *l, const int16_t off[STICK_CHANNELS]) {
 /* --------------------------------------------------------------- rx path --- */
 
 static void note_floats(swlink_t *l, const uint8_t *p, int len) {
-    static const int off[SWTEL_FLOATS] = { 27, 31, 35, 39, 43, 47, 51, 55 };
+    /* Payload offsets, measured on the wire and named by the on-robot SDK's own
+     * parsing: ns_pos (x,y,z) at 26, ns_vel ground (x,y,0) at 38, ns_vel body
+     * (x,y,0) at 50.  The old 27..55 table was off by one because the cmd_id
+     * byte was counted as payload byte 0, and it read noise.  NOTES/14 §1.10. */
+    static const int off[SWTEL_FLOATS] = { 26, 30, 34, 38, 42, 46, 50, 54, 58 };
     for (int i = 0; i < SWTEL_FLOATS; i++) {
         if (off[i] + 4 > len)
             continue;
@@ -286,14 +290,14 @@ static void walk_frames(swlink_t *l, const uint8_t *p, int len) {
         p += n;
         len -= n;
         l->n_frames++;
-        /* VIRTUAL_BUS/DATA_ANALYSIS: the 63-byte motion frame at 1 Hz and the
-         * 12-byte heartbeat at ~10 Hz share one command id. */
+        /* VIRTUAL_BUS/DATA_ANALYSIS: the 62-byte motion frame at 1 Hz and the
+         * 11-byte heartbeat at ~10 Hz share one command id. */
         if (f.cmd_set == 0x48 && f.cmd_id == 0x08) {
-            if (f.payload_len >= 59)
+            if (f.payload_len >= 62)
                 note_floats(l, f.payload, f.payload_len);
-            else if (f.payload_len == 12) {
-                memcpy(l->last12, f.payload, 12);
-                l->have12 = 1;
+            else if (f.payload_len == 11) {
+                memcpy(l->last11, f.payload, 11);
+                l->have11 = 1;
             }
         }
     }
