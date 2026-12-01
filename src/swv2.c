@@ -22,8 +22,10 @@ static const uint8_t MANAGE_TAIL[] = {
 };
 #define MANAGE_TAIL_LEN ((int)(sizeof MANAGE_TAIL))
 
+/* Every channel centred, mask 0, fire clear.  This is what the app sends when
+ * nothing is held, and it is what the robot accepts as a no-op. */
 const uint8_t STICK_IDLE[STICK_PAYLOAD_LEN] = {
-    0x04, 0x00, 0x00, 0x04, 0x20, 0x00, 0x01, 0x08, 0x40, 0x00, 0x02, 0x10,
+    0x00, 0x00, 0x04, 0x20, 0x00, 0x01, 0x08, 0x40, 0x00, 0x02, 0x10,
 };
 
 uint8_t swv2_xor8(const uint8_t *b, int len) {
@@ -171,22 +173,27 @@ int swv2_parse(const uint8_t *raw, int len, swv2_packet_t *out) {
 /* --------------------------------------------------------- DUML v2 frames --- */
 
 int v2_encode(const v2_frame_t *f, uint8_t *out, int cap) {
+    if (f->payload_len < 0 || f->payload_len > V2_MAX_PAYLOAD)
+        return -1;
+    /* The length field counts the WHOLE frame: header + payload + crc16.
+     * duss_event_msg.py:106-110 calls it pack_size and puts it in byte 1 plus
+     * bits 0..1 of byte 2, with bit 2 of byte 2 always set. */
     int total = V2_HDR_LEN + f->payload_len + 2;
-    if (f->payload_len < 0 || total > V2_MAX_FRAME || cap < total)
+    if (cap < total)
         return -1;
     out[0] = V2_SOF;
-    out[1] = (uint8_t)total;
-    out[2] = V2_PROTO;
-    out[3] = f->flags;
+    out[1] = (uint8_t)(total & 0xff);
+    out[2] = (uint8_t)(V2_LEN_MARKER | ((total >> 8) & 3));
+    out[3] = duml_crc8(out, 3);
     out[4] = f->from;
     out[5] = f->to;
     put16(out + 6, f->seq);
-    out[8] = f->cmd_set;
-    out[9] = f->cmd_id;
+    out[8] = f->cmd_type;
+    out[9] = f->cmd_set;
+    out[10] = f->cmd_id;
     if (f->payload_len > 0)
         memcpy(out + V2_HDR_LEN, f->payload, (size_t)f->payload_len);
-    uint16_t crc = duml_crc16(out, total - 2);
-    put16(out + total - 2, crc);
+    put16(out + total - 2, duml_crc16(out, total - 2));
     return total;
 }
 
@@ -194,27 +201,27 @@ int v2_decode(const uint8_t *buf, int len, v2_frame_t *out) {
     memset(out, 0, sizeof *out);
     if (len < 4 || buf[0] != V2_SOF)
         return -1;
-    int ln = buf[1];
-    if (ln < V2_HDR_LEN || ln > len)
+    int ln = buf[1] | ((buf[2] & 3) << 8);
+    if (ln < V2_HDR_LEN + 2 || ln > len)
         return 0; /* need more bytes (or the buffer is short) */
     uint16_t want = get16(buf + ln - 2);
     if (duml_crc16(buf, ln - 2) != want)
         return -1;
-    out->flags = buf[3];
+    out->cmd_type = buf[8];
     out->from = buf[4];
     out->to = buf[5];
     out->seq = get16(buf + 6);
-    out->cmd_set = buf[8];
-    out->cmd_id = buf[9];
+    out->cmd_set = buf[9];
+    out->cmd_id = buf[10];
     out->payload = buf + V2_HDR_LEN;
     out->payload_len = ln - V2_HDR_LEN - 2;
     return ln;
 }
 
-/* -------------------------------------------------- the 12-byte stick frame -- */
+/* -------------------------------------------------- the 11-byte stick frame -- */
 
-/* The payload is a 96-bit little-endian bitfield; touch bits directly rather
- * than emulating a 96-bit integer. */
+/* The payload is an 88-bit little-endian bitfield; touch bits directly rather
+ * than emulating an 88-bit integer. */
 static void set_bits(uint8_t *b, int bit, int width, uint32_t val) {
     for (int i = 0; i < width; i++)
         if ((val >> i) & 1u)
@@ -246,26 +253,26 @@ static int16_t clamp_travel(int16_t v) {
     return v;
 }
 
-void stick_pack(const int16_t off[STICK_CHANNELS], int mask, uint8_t *out12) {
-    memset(out12, 0, STICK_PAYLOAD_LEN);
+void stick_pack(const int16_t off[STICK_CHANNELS], int mask, int fire,
+                uint8_t *out11) {
+    memset(out11, 0, STICK_PAYLOAD_LEN);
     uint8_t m = mask < 0 ? stick_mask_of(off) : (uint8_t)(mask & 3);
-    set_bits(out12, 2, 1, 1); /* bit 2 is set on every frame, idle included */
-    set_bits(out12, 8, 2, m);
+    set_bits(out11, 0, 2, m);
     for (int k = 0; k < STICK_CHANNELS; k++)
-        set_bits(out12, 16 + 11 * k, 11,
+        set_bits(out11, 8 + 11 * k, 11,
                  (uint32_t)(uint16_t)(STICK_CENTRE + clamp_travel(off[k])));
-    if (m)
-        set_bits(out12, 93, 1, 1); /* valid: never set on a mask-0 frame */
+    if (fire)
+        set_bits(out11, 85, 1, 1);
 }
 
-int stick_unpack(const uint8_t in12[STICK_PAYLOAD_LEN], int16_t off[STICK_CHANNELS],
-                 uint8_t *mask, int *valid) {
-    uint8_t m = (uint8_t)get_bits(in12, 8, 2);
+int stick_unpack(const uint8_t in11[STICK_PAYLOAD_LEN], int16_t off[STICK_CHANNELS],
+                 uint8_t *mask, int *fire) {
+    uint8_t m = (uint8_t)get_bits(in11, 0, 2);
     for (int k = 0; k < STICK_CHANNELS; k++)
-        off[k] = (int16_t)(get_bits(in12, 16 + 11 * k, 11) - STICK_CENTRE);
+        off[k] = (int16_t)(get_bits(in11, 8 + 11 * k, 11) - STICK_CENTRE);
     if (mask)
         *mask = m;
-    if (valid)
-        *valid = (int)get_bits(in12, 93, 1);
+    if (fire)
+        *fire = (int)get_bits(in11, 85, 1);
     return 1;
 }

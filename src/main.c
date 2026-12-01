@@ -7,8 +7,8 @@
  * Two transports, B switches between them:
  *
  *   STOCK (default) — the official app's own wireless protocol: UDP 10607,
- *     sw_v2 packets carrying DUML v2 frames, actuated by the app's 00/01
- *     stick frame. No robot-side install, no key, no SDK service
+ *     sw_v2 packets carrying DUML v2 frames, actuated by the app's
+ *     SPECIAL/RM_CONTROL (01/04) stick frame. No robot-side install, no key, no SDK service
  *     (src/swlink.c; dji_robomaster_re NOTES/14 §1.9). Join the robot's AP
  *     or any LAN that reaches it.
  *   BRIDGE — v1 DUML over the on-robot bus bridge (UDP 20020/30030,
@@ -79,7 +79,7 @@ static void draw_text(float x, float y, float scale, u32 color, const char *fmt,
     C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, scale, scale, color);
 }
 
-/* Stock-path HUD: the 40/48 float set is all this link reports, and only its
+/* Stock-path HUD: the 48/08 DATA_ANALYSIS float set is all this link reports, and only its
  * spread means anything — a tilted robot sits at a constant value, motion is
  * the value changing (NOTES/14 §1.9). */
 static void render_top_stock(void) {
@@ -106,9 +106,9 @@ static void render_top_stock(void) {
               "      ch4 %+5d ch6 %+5d  (of +-%d)", swl.off[4], swl.off[6], STICK_TRAVEL);
     y += 20;
 
-    if (swl.n4048) {
-        draw_text(4, y, 0.42f, white, "40/48 x%d  spread %.3f",
-                  swl.n4048, (double)swlink_translation_spread(&swl));
+    if (swl.n_data) {
+        draw_text(4, y, 0.42f, white, "48/08 x%d  spread %.3f",
+                  swl.n_data, (double)swlink_translation_spread(&swl));
         y += 15;
         draw_text(4, y, 0.42f, white, "  lin %+6.3f %+6.3f",
                   (double)swl.f[0], (double)swl.f[1]);
@@ -124,7 +124,7 @@ static void render_top_stock(void) {
             draw_text(4, y, 0.42f, dim, "  12B %s", hex);
         }
     } else {
-        draw_text(4, y, 0.42f, dim, "40/48 none - Y arms hdvt telemetry");
+        draw_text(4, y, 0.42f, dim, "48/08 none - Y arms hdvt telemetry");
     }
 }
 

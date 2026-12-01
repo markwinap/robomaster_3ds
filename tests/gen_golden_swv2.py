@@ -2,33 +2,56 @@
 """Generate golden sw_v2 vectors for tests/test_swv2.c.
 
 Reference codec: dji_robomaster_re/tools/sw_v2_client.py — the sw_v2 layer
-that was extracted from the robot's own libduml_frwk and pinned against live
-captures. Run: python3 tests/gen_golden_swv2.py > tests/golden_swv2.h
+extracted from the robot's own libduml_frwk and pinned against live captures.
+Run: python3 tests/gen_golden_swv2.py > tests/golden_swv2.h
 
-The TX vectors are what our C must produce byte-for-byte. The RX vectors are
-real robot->app packets, kept in tests/rx_fixture.hex (lifted out of a live
-capture of the official app), so the decoder is pinned against traffic we
-never generated. If the fixture is absent the generator falls back to reading
-a capture straight from CAPTURES below.
+Three kinds of vector:
+
+  TX   what our C must produce byte-for-byte.
+  RX   real robot->app packets, kept in tests/rx_fixture.hex (lifted out of a
+       live capture of the official app), so the packet decoder is pinned to
+       traffic we never generated.
+  V2   real DUML v2 frames, one per command the app actually used, kept in
+       tests/v2_golden.txt.  Decoding and re-encoding each one must be
+       byte-exact, which pins the 10-bit length, the header crc8 and the
+       cmd_type / cmd_set / cmd_id bytes to bytes a robot put on the wire.
+
+rx_fixture.hex is checked in, so this stays reproducible without a capture;
+CAPTURES below is only a dev fallback for regenerating it.
 """
 import os
-import struct
 import sys
 
 sys.path.insert(0, '/Users/markwinap/repos/research/dji_robomaster_re/tools')
 import sw_v2_client as S
 
-# dev fallback only — the checked-in rx_fixture.hex is the normal source
+# dev fallback only — the checked-in fixtures are the normal source
 CAPTURES = [
     '/private/var/folders/q0/21jqy8r936d2dzdkn3ynm8fr0000gn/T/opencode/calib.pcap',
 ]
 
 LINK = S.LINK_ID  # 0x441d
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def carray(name, data):
     body = ', '.join(f'0x{b:02x}' for b in data)
     print(f'static const uint8_t {name}[{len(data)}] = {{ {body} }};')
+
+
+def read_fixture(name):
+    path = os.path.join(HERE, name)
+    if not os.path.exists(path):
+        return []
+    rows = []
+    with open(path) as fh:
+        for line in fh:
+            line = line.rstrip('\n')
+            if not line.strip() or line.startswith('#'):
+                continue
+            tag, hexstr = line.split('\t')
+            rows.append((tag, bytes.fromhex(hexstr)))
+    return rows
 
 
 def main():
@@ -43,34 +66,57 @@ def main():
     sticks = [
         # _WIRE: the on-the-wire idle constant, kept separate from the C
         # library's own STICK_IDLE symbol so the test can compare the two.
-        ('STICK_IDLE_WIRE', {}),
-        ('STICK_FWD_FULL', {1: 660}),
-        ('STICK_BACK_FULL', {1: -660}),
-        ('STICK_LEFT_FULL', {0: 660}),
-        ('STICK_PITCH_FULL', {4: 660}),
-        ('STICK_YAW_FULL', {6: 660}),
-        ('STICK_DRIVE_BOTH', {0: -300, 1: 400, 4: -120, 6: 250}),
-        ('STICK_HALF', {1: 330, 6: -330}),
-        ('STICK_EDGE_MINMAX', {0: -660, 1: 660, 4: -660, 6: 660}),
+        ('STICK_IDLE_WIRE', {}, None, False),
+        ('STICK_FWD_FULL', {1: 660}, None, False),
+        ('STICK_BACK_FULL', {1: -660}, None, False),
+        ('STICK_LEFT_FULL', {0: 660}, None, False),
+        ('STICK_PITCH_FULL', {4: 660}, None, False),
+        ('STICK_YAW_FULL', {6: 660}, None, False),
+        ('STICK_DRIVE_BOTH', {0: -300, 1: 400, 4: -120, 6: 250}, None, False),
+        ('STICK_HALF', {1: 330, 6: -330}, None, False),
+        ('STICK_EDGE_MINMAX', {0: -660, 1: 660, 4: -660, 6: 660}, None, False),
+        # the exact pair robomaster_web pins as STICK_DRIVE_HEX / STICK_FIRE_HEX,
+        # so the TypeScript and C ports are checked against the same bytes
+        ('STICK_DRIVE_GATE', {1: 660, 6: -660}, None, False),
+        # the fire button: bit 85, set on 155 of 2322 app stick frames, in 18
+        # runs, against 16 RM/SHOOT_EVENT frames back from the robot
+        ('STICK_FIRE_AT_REST', {}, None, True),
+        ('STICK_FIRE_WHILE_DRIVING', {1: 660, 6: -660}, None, True),
     ]
-    for name, chans in sticks:
-        carray(name, S.build_stick_payload(chans))
-    # forced mask / cleared bit93: the shapes that make the actuation gate show
+    for name, chans, mask, fire in sticks:
+        carray(name, S.build_stick_payload(chans, mask=mask, fire=fire))
+    # forced masks: the shapes that make the actuation gate show
     carray('STICK_MASK0_DEFLECTED', S.build_stick_payload({1: 660}, mask=0))
     carray('STICK_MASK1_ONLY', S.build_stick_payload({1: 660}, mask=1))
     carray('STICK_MASK2_ONLY', S.build_stick_payload({6: 660}, mask=2))
     carray('STICK_MASK3_ALL', S.build_stick_payload({1: 660}, mask=3))
-    carray('STICK_NO_VALID', S.build_stick_payload({1: 660}, valid=False))
     print()
 
     # ------------------------------------------------------------- v2 frames
+    # cmd_type is its own byte: the app sends the stick frame as REQ (0x00) and
+    # the hdvt setup burst as REQ+ack (0x40).
     frames = [
-        ('FRAME_STICK_IDLE', S.build_frame(0x00, 0x01, S.build_stick_payload({}))),
-        ('FRAME_STICK_DRIVE', S.build_frame(0x00, 0x01,
-                                            S.build_stick_payload({1: 660, 6: -660}))),
-        ('FRAME_KEEPALIVE', S.build_frame(0x00, 0x3f, bytes.fromhex('04010101'))),
-        ('FRAME_ARM_4048', S.build_frame(0x40, 0x48, bytes.fromhex('010200000003'),
-                                         flags=0xc7)),
+        ('FRAME_STICK_IDLE', S.build_frame(S.STICK_CMD_SET, S.STICK_CMD_ID,
+                                           S.build_stick_payload({}),
+                                           cmd_type=S.CMD_TYPE_REQ)),
+        ('FRAME_STICK_DRIVE', S.build_frame(S.STICK_CMD_SET, S.STICK_CMD_ID,
+                                            S.build_stick_payload({1: 660, 6: -660}),
+                                            cmd_type=S.CMD_TYPE_REQ)),
+        ('FRAME_STICK_FIRE', S.build_frame(S.STICK_CMD_SET, S.STICK_CMD_ID,
+                                           S.build_stick_payload({1: 660, 6: -660},
+                                                                 fire=True),
+                                           cmd_type=S.CMD_TYPE_REQ)),
+        ('FRAME_KEEPALIVE', S.build_frame(0x3f, 0x04, bytes.fromhex('010101'),
+                                          cmd_type=S.CMD_TYPE_REQ)),
+        # the five hdvt setup frames swlink.c replays, named as the SDK names them
+        ('FRAME_ARM_ADD_NODE', S.build_frame(0x48, 0x01, bytes.fromhex('0200000003'))),
+        ('FRAME_ARM_DEL_MSG', S.build_frame(0x48, 0x04, bytes.fromhex('000201'))),
+        ('FRAME_ARM_ADD_MSG', S.build_frame(0x48, 0x03, bytes.fromhex(
+            '02010000059f22626809000200c49ac5c409000200fd7b4c7809000200'
+            'ceceb7ee090002009c00a449090002000100'))),
+        ('FRAME_ARM_RM77_A', S.build_frame(0x3f, 0x77,
+                                           bytes.fromhex('03030104010201'))),
+        ('FRAME_ARM_RM77_B', S.build_frame(0x3f, 0x77, bytes.fromhex('010401'))),
     ]
     for name, f in frames:
         carray(name, f)
@@ -84,8 +130,7 @@ def main():
     pkt.append(('PKT_MANAGE', S.build_manage(LINK, S.seq_field(0x1234))))
     pkt.append(('PKT_MANAGE_SEQ1', S.build_manage(LINK, S.seq_field(1))))
     pkt.append(('PKT_CTRL_IDLE', S.build_control(0, ((0, 0, 0), (0, 0, 0), (0, 0, 0)),
-                                                 S.build_frame(0x00, 0x01,
-                                                               S.build_stick_payload({})))))
+                                                 frames[0][1])))
     pkt.append(('PKT_CTRL_STICK', S.build_control(0, ((0, 0, 0), (0, 0, 0), (0, 0, 0)),
                                                   stick_frame)))
     # the flow-control shape that keeps the stream window open: slot 0 carries
@@ -93,21 +138,40 @@ def main():
     ack = ((0x2a50, 0x2a50, 0), (0x0001, 0x0002, 0), (0x0003, 0x0004, 0))
     pkt.append(('PKT_CTRL_ACKED', S.build_control(0, ack, stick_frame)))
     pkt.append(('PKT_CTRL_KEEPALIVE', S.build_control(0, ((0, 0, 0),) * 3,
-                                                      S.build_frame(0x00, 0x3f,
-                                                                    bytes.fromhex('04010101')))))
-    pkt.append(('PKT_RELIABLE_ARM', S.build_reliable(S.seq_field(0x1235), S.seq_field(0x1234),
-                                                     0x0100,
-                                                     S.build_frame(0x40, 0x48,
-                                                                   bytes.fromhex('010200000003'),
-                                                                   flags=0xc7))))
+                                                      frames[3][1])))
+    pkt.append(('PKT_RELIABLE_ARM', S.build_reliable(S.seq_field(0x1235),
+                                                     S.seq_field(0x1234), 0x0100,
+                                                     frames[4][1])))
     for name, p in pkt:
         carray(name, p)
     print()
 
+    # ---------------------------------------------- rx: real captured v2 frames
+    v2rows = read_fixture('v2_golden.txt')
+    for i, (tag, f) in enumerate(v2rows):
+        carray(f'V2F{i}', f)
+    print()
+    print('typedef struct {')
+    print('    const char *tag; const uint8_t *data; int len;')
+    print('    int cmd_type, cmd_set, cmd_id, payload_len;')
+    print('} gv2_t;')
+    print()
+    if v2rows:
+        print('#define G_HAVE_V2 1')
+        print('static const gv2_t G_V2[] = {')
+        for i, (tag, f) in enumerate(v2rows):
+            fr = next(iter(S.parse_frames(f)))[0]
+            print(f'    {{ "{tag}", V2F{i}, (int)sizeof V2F{i}, '
+                  f'{fr["cmd_type"]}, {fr["cmd_set"]}, {fr["cmd_id"]}, '
+                  f'{len(fr["payload"])} }},')
+        print('};')
+    else:
+        print('#define G_HAVE_V2 0')
+    print()
+
     # ------------------------------------------------ rx: real captured traffic
-    # The fixture is checked in, so this stays reproducible without the pcap.
     rows = []
-    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rx_fixture.hex')
+    fixture = os.path.join(HERE, 'rx_fixture.hex')
     if os.path.exists(fixture):
         with open(fixture) as fh:
             raws = [bytes.fromhex(line.strip()) for line in fh
@@ -142,10 +206,10 @@ def main():
     print('} gvec_t;')
     print()
     print('static const gvec_t G_STICKS[] = {')
-    for name, _ in sticks:
+    for name, _c, _m, _f in sticks:
         print(f'    {{ "{name}", {name}, (int)sizeof {name} }},')
     for name in ('STICK_MASK0_DEFLECTED', 'STICK_MASK1_ONLY', 'STICK_MASK2_ONLY',
-                 'STICK_MASK3_ALL', 'STICK_NO_VALID'):
+                 'STICK_MASK3_ALL'):
         print(f'    {{ "{name}", {name}, (int)sizeof {name} }},')
     print('};')
     print()
@@ -164,7 +228,7 @@ def main():
         print('typedef struct {')
         print('    const char *tag; const uint8_t *data; int len;')
         print('    int type, link, seq_field, n_channels, frames, truncated;')
-        print('    uint8_t cmd_set, cmd_id;')
+        print('    uint8_t cmd_type, cmd_set, cmd_id;')
         print('} gparse_t;')
         print()
         print('static const gparse_t G_RX[] = {')
@@ -173,7 +237,8 @@ def main():
             print(f'    {{ "RX{i}", RX{i}, (int)sizeof RX{i}, {w["type"]}, {w["link_id"]}, '
                   f'{w["seq_field"]}, {w.get("n_channels", 0)}, {len(frames_ok)}, '
                   f'{1 if w["truncated"] else 0}, '
-                  f'{fr["cmd_set"] if fr else 0}, {fr["cmd_id"] if fr else 0} }},')
+                  f'{fr["cmd_type"] if fr else 0}, {fr["cmd_set"] if fr else 0}, '
+                  f'{fr["cmd_id"] if fr else 0} }},')
         print('};')
     else:
         print('#define G_HAVE_RX 0')

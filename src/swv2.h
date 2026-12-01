@@ -28,7 +28,8 @@
  * u32 0, u16 ctr, u16 x } then the frames.
  *
  * The DUML frames inside are v2, not the v1 frames the bridge path uses:
- * 10-byte header, single-byte length, no header crc8, crc16 trailer.
+ * 11-byte header, 10-bit length with bit 2 of byte 2 always set, a crc8 over
+ * the first three bytes, and a crc16 trailer.
  *
  * Flow control is the part that decides whether a third-party client works at
  * all (NOTES/14 §1.4.1): the robot holds WINDOW=99 packets of credit in the
@@ -117,17 +118,45 @@ uint8_t swv2_xor8(const uint8_t *b, int len);
 
 /* ------------------------------------------------------- DUML v2 frame --- */
 
-#define V2_SOF        0x55
-#define V2_PROTO      0x04
-#define V2_HDR_LEN    10
-#define V2_MAX_FRAME  255 /* length field is one byte */
+/* Header is 11 bytes, not 10.  The robot's own builder proves the layout —
+ * dji_robomaster_re dji_sdk_src/robomaster/duss_event_msg.py:113 emits exactly
+ * this, and tools/pcap_cmds.py checks it against 4199/4199 frames of a real
+ * app session:
+ *
+ *   0  0x55
+ *   1  len_lo            \  payload length, 10 bits total
+ *   2  len_hi | 0x04     /  bit 2 is ALWAYS set — it is not a protocol field,
+ *                          which is why every frame under 256 bytes reads 0x04
+ *   3  crc8(bytes 0..2)     init 0x77, reflected poly 0x8C — not flags
+ *   4  from (src packid)
+ *   5  to   (dst packid)
+ *   6  seq_lo          \  zero on the wire in every capture so far
+ *   7  seq_hi          /
+ *   8  cmd_type        0x00 req, 0x40 req+ack, 0x80 ack, 0xc0 ack+ack
+ *   9  cmd_set
+ *  10  cmd_id
+ *     payload ...
+ *     crc16_lo crc16_hi over bytes 0 .. 10+payload_len
+ *
+ * The full command id is cmd_id[15:0] | cmd_set[23:16] | cmd_type[31:30], per
+ * DjiProtocolEncoder::GetFullCmdId in the app's libunitybridge.so.  A "set/id"
+ * pair like 0x3f/0x50 is RM/SHOOT_EVENT; cmd_type is a separate byte.  An
+ * earlier reading of this header as 10 bytes swapped the two and mislabelled
+ * every command in the notes.
+ */
+#define V2_SOF         0x55
+#define V2_LEN_MARKER  0x04 /* byte 2, always set */
+#define V2_HDR_LEN     11
+#define V2_MAX_PAYLOAD 1023 /* the length field is 10 bits */
 
-/* flags as the app sends them: 0x20 on every stick frame. The bit-7 ack rule
- * of v1 does not apply here — hdvt answers these at type 1, not by attri. */
-#define V2_FLAG_ACK   0x80
+#define V2_CMD_TYPE_REQ     0x00
+#define V2_CMD_TYPE_REQ_ACK 0x40 /* what the app sends for anything it wants */
+#define V2_CMD_TYPE_ACK     0x80
+#define V2_CMD_TYPE_ACK_ACK 0xc0
+#define V2_IS_ACK(t)        (((t) & 0x80) != 0)
 
 typedef struct {
-    uint8_t flags, from, to, cmd_set, cmd_id;
+    uint8_t cmd_type, from, to, cmd_set, cmd_id;
     uint16_t seq;
     const uint8_t *payload; /* decode: points into the source buffer */
     int payload_len;
@@ -142,20 +171,27 @@ int v2_decode(const uint8_t *buf, int len, v2_frame_t *out);
 
 /* ------------------------------------------------- the actuation frame --- */
 /*
- * DUML 00/01, flags 0x20, mobile 0x02 -> hdvt 0x09, in a type-4 packet, one
- * frame per stick sample at ~50 Hz while driving (11 Hz idle). Payload is
- * exactly 12 bytes, a 96-bit little-endian bitfield:
+ * SPECIAL/RM_CONTROL — cmd_type 0x00, cmd_set 0x01, cmd_id 0x04 — from mobile
+ * 0x02 to hdvt 0x09, in a type-4 packet, one frame per stick sample at ~50 Hz
+ * while driving (11 Hz at rest).  Payload is exactly 11 bytes, an 88-bit
+ * little-endian bitfield:
  *
- *   bit 0..15    u16: bit 2 always set, bits 8-9 = engaged-stick mask
- *   bit 16+11k   channel k, 11 bits, LSB-first, k = 0..6, centre 1024
- *   bit 93       valid flag: set whenever the mask is non-zero, never at 0
- *   bit 94..95   always zero
+ *   bit 0..1     engaged-stick mask — the actuation gate
+ *   bit 2..7     zero in every captured frame
+ *   bit 8+11k    channel k, 11 bits, LSB-first, k = 0..6, centre 1024
+ *   bit 85       fire button (see below)
+ *   bit 86..87   zero
  *
- * The mask is the actuation gate, and it selects which channel group hdvt
- * reads (NOTES/14 §1.9, six forced-mask runs judged on telemetry spread):
- * mask 0 is dead flat even at full travel, ch1 with mask 2 is dead, ch6 with
- * mask 1 is dead, mask 3 drives everything. Send mask 3 and no client has to
- * track which stick the app is holding.
+ * An earlier reading of this payload as 12 bytes put a "constant bit 2" and a
+ * "valid flag" at bit 93 in it.  Both were the cmd_id byte 0x04 at the head of
+ * the payload, shifted into the bitfield; the real payload is 11 bytes and has
+ * neither.
+ *
+ * The mask is the gate, and it selects which channel group hdvt reads
+ * (NOTES/14 §1.9, six forced-mask runs judged on telemetry spread): mask 0 is
+ * dead flat even at full travel, ch1 with mask 2 is dead, ch6 with mask 1 is
+ * dead, mask 3 drives everything.  Send mask 3 and no client has to track
+ * which stick the app is holding.
  *
  * Channel map, VERIFIED live with the robot on the ground, offsets from
  * centre, app travel +-660:
@@ -168,8 +204,18 @@ int v2_decode(const uint8_t *buf, int len, v2_frame_t *out);
  *
  * There is no gimbal-yaw channel: the app turns the head by rotating the
  * chassis, which is why ch6 is a chassis axis.
+ *
+ * Bit 85 is the fire button.  In the app capture 155 of 2322 stick frames set
+ * it, in 18 runs, and the robot pushed exactly 16 RM/SHOOT_EVENT (0x3f/0x50)
+ * frames back; 141 of the 155 sit on mask 2, and 101 of them have every
+ * channel centred, which is what a thumb-only tap looks like.  A drive-only
+ * capture has 323 stick frames, zero bit-85, and zero SHOOT_EVENT.  The app
+ * never sends RM/SHOOT_CMD (0x3f/0x51) at all.  Correlation is exact; the
+ * one live send is still owed.
  */
-#define STICK_PAYLOAD_LEN 12
+#define STICK_PAYLOAD_LEN 11
+#define STICK_CMD_SET     0x01 /* SPECIAL */
+#define STICK_CMD_ID      0x04 /* RM_CONTROL */
 #define STICK_CENTRE      1024
 #define STICK_TRAVEL      660 /* measured app min 364 / max 1684 */
 #define STICK_CHANNELS    7
@@ -177,18 +223,20 @@ int v2_decode(const uint8_t *buf, int len, v2_frame_t *out);
 #define STICK_MASK_TURRET    2 /* bit1: ch4/ch6 held */
 #define STICK_MASK_ALL       3
 
-/* the app's idle constant: every channel centred, mask 0, valid clear */
+/* the app's idle constant: every channel centred, mask 0, fire clear */
 extern const uint8_t STICK_IDLE[STICK_PAYLOAD_LEN];
 
 /* mask implied by a set of offsets — what the app sends */
 uint8_t stick_mask_of(const int16_t off[STICK_CHANNELS]);
 
-/* Encode offsets (signed, from centre; clamped to +-STICK_TRAVEL). mask < 0
+/* Encode offsets (signed, from centre; clamped to +-STICK_TRAVEL).  mask < 0
  * means "derive it from the offsets", which is the normal case. */
-void stick_pack(const int16_t off[STICK_CHANNELS], int mask, uint8_t *out12);
+void stick_pack(const int16_t off[STICK_CHANNELS], int mask, int fire,
+                uint8_t *out11);
 
-/* Decode back. Returns 0 when the payload is not 12 bytes of stick frame. */
-int stick_unpack(const uint8_t in12[STICK_PAYLOAD_LEN], int16_t off[STICK_CHANNELS],
-                 uint8_t *mask, int *valid);
+/* Decode back.  Returns 0 when the payload is not 11 bytes of stick frame.
+ * mask and fire may be NULL. */
+int stick_unpack(const uint8_t in11[STICK_PAYLOAD_LEN], int16_t off[STICK_CHANNELS],
+                 uint8_t *mask, int *fire);
 
 #endif /* SWV2_H */

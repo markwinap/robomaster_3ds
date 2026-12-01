@@ -20,7 +20,7 @@ test_swv2: test_swv2.c golden_swv2.h ../src/swv2.c ../src/duml/crc.c
 golden.h: gen_golden.py
 	python3 gen_golden.py > golden.h
 
-golden_swv2.h: gen_golden_swv2.py rx_fixture.hex
+golden_swv2.h: gen_golden_swv2.py rx_fixture.hex v2_golden.txt
 	python3 gen_golden_swv2.py > golden_swv2.h
 
 clean:

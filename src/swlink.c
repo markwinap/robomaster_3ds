@@ -10,29 +10,40 @@
 #define PKT_DST_HDVT   0x09
 #define STICK_HZ       50
 #define STICK_PERIOD_MS (1000 / STICK_HZ)
-#define KA_PERIOD_MS   1000  /* the app's 1 Hz 00/3f */
+#define KA_PERIOD_MS   1000  /* the app's 1 Hz RM/SPECIAL_CONTROL (3f/04) */
 #define MANAGE_RETRY_MS 1500
 #define RX_TIMEOUT_MS  3000
 #define FAILSAFE_RETRY_MS 2000
 
-/* The app's hdvt setup burst, replayed byte-exact except for the frame seq.
- * GUESS-grade individually: what was measured is that 40/48 telemetry flows
- * with this burst and stops without it (NOTES/14 §1.9); which single frame
- * arms it was never isolated.  The 48-byte 40/48 is a subject list — its
- * entries decode to Battery, 0x00020009c4c59ac4 (not in the gen-B uuid
- * table), MoveMode, Position and Velocity.  Deliberately left out: the
- * 40/02 time sync to the FC (it writes the robot's clock) and everything
- * addressed to the media host 0x28. */
+/* The app's hdvt setup burst, replayed byte-exact except for the frame seq and
+ * the header crc8.  GUESS-grade individually: what was measured is that 48-set
+ * DATA_ANALYSIS telemetry flows with this burst and stops without it
+ * (NOTES/14 §1.9); which single frame arms it was never isolated.  The names
+ * come from dji_sdk_src/robomaster/duml_cmdset.py: 48 is VIRTUAL_BUS, 3f is RM,
+ * and the ids below are ADD_NODE / DEL_MSG / ADD_MSG.  The 48-byte ADD_MSG is a
+ * subject list — its entries decode to Battery, 0x00020009c4c59ac4 (not in the
+ * gen-B uuid table), MoveMode, Position and Velocity.  Deliberately left out:
+ * the time sync to the FC (it writes the robot's clock) and everything
+ * addressed to the media host 0x28.
+ *
+ * Each payload here starts at what the app puts in the cmd_id byte, so the
+ * table reads (cmd_type, cmd_set, cmd_id, payload...) and the payload excludes
+ * the id.  VERIFIED against app_all.pcap: the stick frame and all three
+ * VIRTUAL_BUS frames we emit are byte-identical to the app's apart from the
+ * frame seq and crc16 — including the crc8 in byte 3, which comes out as the
+ * app's own 0xc7 / 0x56 / 0xda.  Those are the values an earlier version of
+ * this table carried in a "flags" field, copied out of the capture; the
+ * encoder now computes them.  Only the RM/0x77 pair is ours, not the app's. */
 typedef struct {
-    uint8_t cmd_set, cmd_id, flags;
+    uint8_t cmd_type, cmd_set, cmd_id;
     const uint8_t *payload;
     int len;
 } arm_frame_t;
 
-static const uint8_t ARM_4048_A[] = { 0x01, 0x02, 0x00, 0x00, 0x00, 0x03 };
-static const uint8_t ARM_4048_B[] = { 0x04, 0x00, 0x02, 0x01 };
-static const uint8_t ARM_4048_LIST[] = {
-    0x03, 0x02, 0x01, 0x00, 0x00, 0x05,
+static const uint8_t ARM_4801_NODE[] = { 0x02, 0x00, 0x00, 0x00, 0x03 };
+static const uint8_t ARM_4804_MSG[] = { 0x00, 0x02, 0x01 };
+static const uint8_t ARM_4803_LIST[] = {
+    0x02, 0x01, 0x00, 0x00, 0x05,
     0x9f, 0x22, 0x62, 0x68, 0x09, 0x00, 0x02, 0x00,
     0xc4, 0x9a, 0xc5, 0xc4, 0x09, 0x00, 0x02, 0x00,
     0xfd, 0x7b, 0x4c, 0x78, 0x09, 0x00, 0x02, 0x00,
@@ -40,21 +51,21 @@ static const uint8_t ARM_4048_LIST[] = {
     0x9c, 0x00, 0xa4, 0x49, 0x09, 0x00, 0x02, 0x00,
     0x01, 0x00,
 };
-static const uint8_t ARM_403F_A[] = { 0x77, 0x03, 0x03, 0x01, 0x04, 0x01, 0x02, 0x01 };
-static const uint8_t ARM_403F_B[] = { 0x77, 0x01, 0x04, 0x01 };
+static const uint8_t ARM_3F77_A[] = { 0x03, 0x03, 0x01, 0x04, 0x01, 0x02, 0x01 };
+static const uint8_t ARM_3F77_B[] = { 0x01, 0x04, 0x01 };
 
 static const arm_frame_t ARM_FRAMES[] = {
-    { 0x40, 0x48, 0xc7, ARM_4048_A,   sizeof ARM_4048_A },
-    { 0x40, 0x48, 0x56, ARM_4048_B,   sizeof ARM_4048_B },
-    { 0x40, 0x48, 0xda, ARM_4048_LIST, sizeof ARM_4048_LIST },
-    { 0x40, 0x3f, 0x6d, ARM_403F_A,   sizeof ARM_403F_A },
-    { 0x40, 0x3f, 0x56, ARM_403F_B,   sizeof ARM_403F_B },
+    { V2_CMD_TYPE_REQ_ACK, 0x48, 0x01, ARM_4801_NODE, sizeof ARM_4801_NODE },
+    { V2_CMD_TYPE_REQ_ACK, 0x48, 0x04, ARM_4804_MSG,  sizeof ARM_4804_MSG },
+    { V2_CMD_TYPE_REQ_ACK, 0x48, 0x03, ARM_4803_LIST, sizeof ARM_4803_LIST },
+    { V2_CMD_TYPE_REQ_ACK, 0x3f, 0x77, ARM_3F77_A,    sizeof ARM_3F77_A },
+    { V2_CMD_TYPE_REQ_ACK, 0x3f, 0x77, ARM_3F77_B,    sizeof ARM_3F77_B },
 };
 #define N_ARM ((int)(sizeof ARM_FRAMES / sizeof ARM_FRAMES[0]))
 
 /* used by swlink_stop(), which sits above them */
-static int send_frame(swlink_t *l, uint8_t cmd_set, uint8_t cmd_id,
-                      uint8_t flags, const uint8_t *payload, int len);
+static int send_frame(swlink_t *l, uint8_t cmd_type, uint8_t cmd_set,
+                      uint8_t cmd_id, const uint8_t *payload, int len);
 
 static void slog(swlink_t *l, const char *fmt, ...) {
     va_list ap;
@@ -118,8 +129,9 @@ void swlink_stop(swlink_t *l) {
     if (l->state == SW_ACTIVE || l->state == SW_FAILSAFE) {
         int16_t zero[STICK_CHANNELS] = { 0 };
         uint8_t pay[STICK_PAYLOAD_LEN];
-        stick_pack(zero, 0, pay);
-        send_frame(l, 0x00, 0x01, 0x20, pay, (int)sizeof pay);
+        stick_pack(zero, 0, 0, pay);
+        send_frame(l, V2_CMD_TYPE_REQ, STICK_CMD_SET, STICK_CMD_ID,
+                   pay, (int)sizeof pay);
     }
     rm3ds_udp_close();
     l->state = SW_IDLE;
@@ -146,11 +158,11 @@ static int ack_slots(swlink_t *l, swv2_channel_t *ch) {
 /* One DUML v2 frame to hdvt, inside a type-4 control packet: header
  * seq_field 0, the ack slots, then the frame.  This is exactly the shape the
  * app's stick thread produces. */
-static int send_frame(swlink_t *l, uint8_t cmd_set, uint8_t cmd_id,
-                      uint8_t flags, const uint8_t *payload, int len) {
+static int send_frame(swlink_t *l, uint8_t cmd_type, uint8_t cmd_set,
+                      uint8_t cmd_id, const uint8_t *payload, int len) {
     v2_frame_t f;
     memset(&f, 0, sizeof f);
-    f.flags = flags;
+    f.cmd_type = cmd_type;
     f.from = PKT_SRC_MOBILE;
     f.to = PKT_DST_HDVT;
     f.seq = l->frame_seq++;
@@ -196,7 +208,7 @@ void swlink_arm_telemetry(swlink_t *l) {
         const arm_frame_t *a = &ARM_FRAMES[i];
         v2_frame_t f;
         memset(&f, 0, sizeof f);
-        f.flags = a->flags;
+        f.cmd_type = a->cmd_type;
         f.from = PKT_SRC_MOBILE;
         f.to = PKT_DST_HDVT;
         f.seq = l->frame_seq++;
@@ -237,10 +249,14 @@ void swlink_stick(swlink_t *l, const int16_t off[STICK_CHANNELS]) {
         memcpy(cmd, off, sizeof cmd);
 
     uint8_t pay[STICK_PAYLOAD_LEN];
-    stick_pack(cmd, -1, pay); /* mask derived, as the app does */
+    /* Mask derived from the offsets, fire never held: what the app sends while
+     * its thumbs move.  cmd_type 0x00 (REQ) is what all 2322 app stick frames
+     * carry, and it is what drives the robot. */
+    stick_pack(cmd, -1, 0, pay);
     memcpy(l->off, cmd, sizeof cmd);
     l->mask = stick_mask_of(cmd);
-    send_frame(l, 0x00, 0x01, 0x20, pay, (int)sizeof pay);
+    send_frame(l, V2_CMD_TYPE_REQ, STICK_CMD_SET, STICK_CMD_ID,
+               pay, (int)sizeof pay);
 }
 
 /* --------------------------------------------------------------- rx path --- */
@@ -258,7 +274,7 @@ static void note_floats(swlink_t *l, const uint8_t *p, int len) {
         if (v < l->fmin[i]) l->fmin[i] = v;
         if (v > l->fmax[i]) l->fmax[i] = v;
     }
-    l->n4048++;
+    l->n_data++;
 }
 
 static void walk_frames(swlink_t *l, const uint8_t *p, int len) {
@@ -270,7 +286,9 @@ static void walk_frames(swlink_t *l, const uint8_t *p, int len) {
         p += n;
         len -= n;
         l->n_frames++;
-        if (f.cmd_set == 0x40 && f.cmd_id == 0x48) {
+        /* VIRTUAL_BUS/DATA_ANALYSIS: the 63-byte motion frame at 1 Hz and the
+         * 12-byte heartbeat at ~10 Hz share one command id. */
+        if (f.cmd_set == 0x48 && f.cmd_id == 0x08) {
             if (f.payload_len >= 59)
                 note_floats(l, f.payload, f.payload_len);
             else if (f.payload_len == 12) {
@@ -340,8 +358,8 @@ void swlink_tick(swlink_t *l) {
 
     case SW_ACTIVE:
         if (now - l->last_ka_at >= KA_PERIOD_MS) {
-            static const uint8_t KA[] = { 0x04, 0x01, 0x01, 0x01 };
-            send_frame(l, 0x00, 0x3f, 0x20, KA, (int)sizeof KA);
+            static const uint8_t KA[] = { 0x01, 0x01, 0x01 };
+            send_frame(l, V2_CMD_TYPE_REQ, 0x3f, 0x04, KA, (int)sizeof KA);
             l->last_ka_at = now;
         }
         if (now - l->last_rx_at >= RX_TIMEOUT_MS) {
@@ -382,7 +400,7 @@ int swlink_is_active(const swlink_t *l) { return l->state == SW_ACTIVE; }
 float swlink_translation_spread(const swlink_t *l) {
     float a = l->fmax[0] - l->fmin[0];
     float b = l->fmax[1] - l->fmin[1];
-    if (l->n4048 < 2)
+    if (l->n_data < 2)
         return 0.0f;
     return a > b ? a : b;
 }

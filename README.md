@@ -9,7 +9,7 @@ Two transports, switched live with **B**:
 ```
 STOCK (default)  3DS ──UDP 10607──► dji_hdvt_uav on the S1
                  sw_v2 packets + DUML v2 frames, the official app's own
-                 00/01 stick frame.  Nothing installed on the robot.
+                 01/04 stick frame.  Nothing installed on the robot.
 
 BRIDGE (fallback) 3DS ──UDP 20020/30030──► duml_bus_bridge.py (on the S1)
                  DUML v1 frames ──► abstract unix bus \0/duss/mb/0x906
@@ -33,20 +33,22 @@ commands.
 | | stock 10607 | bridge 20020 |
 |---|---|---|
 | robot-side install | none | python script |
-| frame format | DUML v2 (10-byte header) | DUML v1 (11-byte header) |
-| drive | `00/01` stick frame, 50 Hz | `3f/21` velocity keepalive |
+| frame format | DUML v2 (11-byte header) | DUML v1 (11-byte header) |
+| drive | `01/04` stick frame, 50 Hz | `3f/21` velocity keepalive |
 | gimbal yaw | **no channel** — turn the chassis | yes |
-| shooter | no command on this link | gel + IR |
-| telemetry | `40/48` float set only | full SDK subjects |
+| shooter | stick bit 85 = fire (robot answers `3f/50` SHOOT_EVENT) | gel + IR |
+| telemetry | `48/08` DATA_ANALYSIS float set only | full SDK subjects |
 | video | arrives (~440 pkt/s), discarded | n/a |
 
 ## What the stock path actually sends
 
-DUML `00/01`, flags `0x20`, mobile `0x02` → hdvt `0x09`, inside a type-4
-sw_v2 packet, one frame per stick sample at ~50 Hz. Payload is 12 bytes, a
-96-bit little-endian bitfield: channel *k* at bit `16+11k` (11 bits, centre
-1024), and **byte 1 bits 8–9 are an engaged-stick mask that gates actuation**
-— deflected channels with mask 0 are answered and ignored. The mask is
+SPECIAL / RM_CONTROL — v2 `cmd_type 0x00`, `cmd_set 0x01`, `cmd_id 0x04` —
+mobile `0x02` → hdvt `0x09`, inside a type-4 sw_v2 packet, one frame per stick
+sample at ~50 Hz. Payload is 11 bytes, an 88-bit little-endian bitfield:
+channel *k* at bit `8+11k` (11 bits, centre 1024), **bits 0–1 an engaged-stick
+mask that gates actuation** — deflected channels with mask 0 are answered and
+ignored — and **bit 85 the fire button**, which the app sets on 155 of its
+2 322 stick frames while the robot pushes 16 `RM/SHOOT_EVENT` back. The mask is
 derived from the offsets, so it is always 3 the moment any stick moves and 0
 when every channel is centred, matching the app's idle constant. (The web
 gateway instead sends a constant 3 while driving; both work, and constant 3 is
@@ -87,11 +89,11 @@ makes the robot allocate session state, and ack channel slot 0 must carry the
 | B | switch transport: stock 10607 ↔ bridge 20020 |
 | START | connect / disconnect |
 | SELECT | cycle robot address preset |
-| Y | stock: arm hdvt `40/48` telemetry · bridge: recenter gimbal |
+| Y | stock: arm hdvt `48/08` telemetry · bridge: recenter gimbal |
 | X / R | bridge only: fire gel / IR |
 
 Top screen: HUD. On the stock path that is the stick mask, the offsets being
-sent, and the `40/48` float set — read its **spread**, not its value: a
+sent, and the `48/08` DATA_ANALYSIS float set — read its **spread**, not its value: a
 tilted robot sits at a constant number, motion is that number changing, and
 the rotation set keeps drifting for seconds after the robot stops. On the
 bridge path it is battery / velocity / attitude / gimbal / TOF / ESC / mode.
@@ -140,7 +142,7 @@ make -C tests golden_swv2.h  # from dji_robomaster_re/tools/sw_v2_client.py
 ## Layout
 
 ```
-src/swv2.{h,c}  sw_v2 packet layer + DUML v2 frames + the 12-byte stick
+src/swv2.{h,c}  sw_v2 packet layer + DUML v2 frames + the 11-byte stick
                 codec.  libctru-free, so tests/ compiles it directly
 src/swlink.c    stock session on UDP 10607: manage, 50 Hz stick stream,
                 flow-control acks, RX pump, failsafe
