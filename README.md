@@ -1,91 +1,160 @@
 # robomaster_3ds
 
-Drive a DJI RoboMaster S1 from a modded Nintendo 3DS. A libctru homebrew
-app that speaks DJI's DUML protocol over WiFi UDP — the 3DS counterpart of
+Drive a DJI RoboMaster S1 from a modded Nintendo 3DS. A libctru homebrew app
+that speaks DJI's own wireless protocol over WiFi UDP — the 3DS counterpart of
 [robomaster_web](https://github.com/markwinap/robomaster_web).
 
+Two transports, switched live with **B**:
+
 ```
- 3DS (WiFi UDP) ──► duml_bus_bridge.py (on the S1, UDP 20020/30030)
-                        └──► abstract unix bus \0/duss/mb/0x906 ──► router 0x900 ──► FCs
+STOCK (default)  3DS ──UDP 10607──► dji_hdvt_uav on the S1
+                 sw_v2 packets + DUML v2 frames, the official app's own
+                 00/01 stick frame.  Nothing installed on the robot.
+
+BRIDGE (fallback) 3DS ──UDP 20020/30030──► duml_bus_bridge.py (on the S1)
+                 DUML v1 frames ──► abstract unix bus \0/duss/mb/0x906
+                 ──► router 0x900 ──► FCs.  Needs the script deployed first.
 ```
 
-## Why this transport
+## Why two
 
-The S1's network SDK ports are not bound on current firmware, and the 3DS has
-no USB host (the verified USB-CDC path is out). The only network route into
-the robot's internal DUML bus is the bridge deployed on the robot —
-`robomaster_web/tools/duml_bus_bridge.py` — which this app talks to directly.
-Because the bridge is a raw-bus carrier, commands are addressed to the real
-device hosts (chassis `0xc3`, gimbal `0x04`, blaster `0x17`) and the chassis
-is put into SDK work mode (`3f/19`) before any drive frame, exactly as the
-gateway does. See `dji_robomaster_re/NOTES/13_wire_driver_guide.md`.
+The stock path is the default because it needs nothing on the robot: no
+script, no key, no SDK service, no firmware change. It is the app's own
+session, reproduced — one manage request on UDP 10607 allocates the peer
+session, and after that the app's actuation frame drives the robot. Verified
+live in `dji_robomaster_re/NOTES/14_raw_protocol_spec.md` §1.9.
+
+The bridge path is the fallback because it needs `duml_bus_bridge.py` running
+on the robot (`robomaster_web/tools/deploy_bus_bridge.sh`). What it buys is
+the parts the stock link does not carry: the full SDK subject telemetry
+(battery, velocity, attitude, TOF, ESCs) and the shooter / gimbal-task
+commands.
+
+| | stock 10607 | bridge 20020 |
+|---|---|---|
+| robot-side install | none | python script |
+| frame format | DUML v2 (10-byte header) | DUML v1 (11-byte header) |
+| drive | `00/01` stick frame, 50 Hz | `3f/21` velocity keepalive |
+| gimbal yaw | **no channel** — turn the chassis | yes |
+| shooter | no command on this link | gel + IR |
+| telemetry | `40/48` float set only | full SDK subjects |
+| video | arrives (~440 pkt/s), discarded | n/a |
+
+## What the stock path actually sends
+
+DUML `00/01`, flags `0x20`, mobile `0x02` → hdvt `0x09`, inside a type-4
+sw_v2 packet, one frame per stick sample at ~50 Hz. Payload is 12 bytes, a
+96-bit little-endian bitfield: channel *k* at bit `16+11k` (11 bits, centre
+1024), and **byte 1 bits 8–9 are an engaged-stick mask that gates actuation**
+— deflected channels with mask 0 are answered and ignored. The mask is
+derived from the offsets, so it is always 3 the moment any stick moves.
+Channel map, measured on the ground:
+
+```
+ch1 chassis forward   + = forward        ch4 gimbal pitch   + = head up
+ch0 chassis strafe    + = left           ch6 chassis yaw    + = clockwise
+ch2 ch3 ch5  centred in the app, never decoded
+```
+
+Travel is ±660 (the app's own measured range), and `L` scales it to 40%.
+
+Two flow-control details decide whether a third-party client works at all,
+both handled in `src/swlink.c`: the manage request is the only packet that
+makes the robot allocate session state, and ack channel slot 0 must carry the
+`seq_field` of the last type-2 packet received — otherwise the robot's
+99-packet window closes and the link goes quiet.
 
 ## Prerequisites
 
 - Modded 3DS (Luma3DS) + Homebrew Launcher (`.3dsx`) or FBI (`.cia`)
-- The bus bridge running on the robot (see robomaster_web: `tools/deploy_bus_bridge.sh`)
 - **Save the WiFi network in System Settings first** — homebrew cannot join
-  networks itself. Either join the robot's AP (robot = `192.168.2.1`) or a
-  LAN where the bridge host lives (edit `LAN_IP` in `src/main.c`)
+  networks itself. Either join the robot's AP (robot = `192.168.2.1`) or a LAN
+  that reaches it. `SELECT` cycles the address presets: `AP` / `STA` (robot on
+  your LAN, edit `STA_IP`) / `bridge-host` (edit `LAN_IP`).
+- Only for the bridge path: the bus bridge deployed on the robot
 
 ## Controls
 
 | Input | Action |
 |---|---|
-| Circle pad | drive (fwd/strafe + yaw); full stick = 1.5 m/s |
-| C stick (New 3DS) / D-pad | turret yaw/pitch velocity |
-| X | fire gel blaster |
-| R | fire IR blaster |
-| Y | recenter gimbal (`3f/b2`; blocked while the FC's center-latch is set) |
-| A | emergency stop (instant zero velocity) |
-| L | slow mode (40% speed) |
+| Circle pad | drive: forward + strafe |
+| C stick (New 3DS) / D-pad | chassis yaw + gimbal pitch (stock); turret yaw/pitch (bridge) |
+| A | emergency stop (centred sticks / zero velocity) |
+| L | slow mode (40%) |
+| B | switch transport: stock 10607 ↔ bridge 20020 |
 | START | connect / disconnect |
-| SELECT | toggle robot AP ↔ LAN address |
+| SELECT | cycle robot address preset |
+| Y | stock: arm hdvt `40/48` telemetry · bridge: recenter gimbal |
+| X / R | bridge only: fire gel / IR |
 
-Top screen: telemetry HUD (battery, velocity, attitude, gimbal, TOF, ESCs,
-chassis mode, state-machine log). Bottom: legend + session log.
-No camera video — the 3DS has no H.264 decode; telemetry HUD instead.
+Top screen: HUD. On the stock path that is the stick mask, the offsets being
+sent, and the `40/48` float set — read its **spread**, not its value: a
+tilted robot sits at a constant number, motion is that number changing, and
+the rotation set keeps drifting for seconds after the robot stops. On the
+bridge path it is battery / velocity / attitude / gimbal / TOF / ESC / mode.
+Bottom screen: legend + link log.
 
-## Safety model (mirrors the gateway)
+## Safety model
 
-- 1 Hz heartbeat `3f/d5`; the robot kills the session after 3 s of silence
-- velocity keepalives at ~15 Hz with explicit zeros when inputs are idle
-- RX silence > 3 s ⇒ FAILSAFE: explicit zero velocity + zero gimbal speed,
-  then automatic reconnect
-- fresh `action_id` per gimbal task command; `48/04` delete before `48/03`
-  subscribe (subscriptions outlive the link on the raw bus)
+- the stick frame is the command and it expires, so it is refreshed at 50 Hz;
+  `swlink_stick()` rate-limits to that
+- centred offsets are always safe, so the failsafe is "keep streaming the
+  centred frame" plus a fresh manage
+- 3 s of RX silence ⇒ FAILSAFE: sticks zeroed, session re-opened
+- disconnect sends one centred frame before closing the socket, rather than
+  relying on the robot's expiry timer
+- bridge path keeps the gateway's rules: 1 Hz `3f/d5` heartbeat, ~15 Hz
+  velocity keepalives with explicit zeros, fresh `action_id` per gimbal task,
+  `48/04` delete before `48/03` subscribe
+
+## Status
+
+The stock codec is pinned by golden vectors generated from the reference
+implementation that was verified on a real robot, and the 3DSX builds clean.
+**Live drive from the 3DS has not been run yet** — the robot was powered off.
+Expect the same behaviour the reference client shows, but confirm with small
+travel first (`L` for slow mode).
 
 ## Build
 
 ```sh
-# host codec tests (byte-exact vs the hardware-verified Python reference):
+# host codec tests (byte-exact vs the hardware-verified Python references):
 make -C tests test
 
 # 3DS binary (needs devkitARM):
 export DEVKITPRO=/opt/devkitpro DEVKITARM=/opt/devkitpro/devkitARM
+export PATH=$DEVKITARM/bin:$PATH
 make            # -> robomaster_3ds.3dsx
 ```
 
-Regenerate golden frames after touching `src/duml/commands.c`:
+Regenerate the golden vectors after touching `src/duml/` or `src/swv2.c`:
 
 ```sh
-make -C tests golden.h   # requires dji_robomaster_re next to this repo
+make -C tests golden.h       # from dji_robomaster_re/tools/duml_codec.py
+make -C tests golden_swv2.h  # from dji_robomaster_re/tools/sw_v2_client.py
 ```
 
 ## Layout
 
 ```
-src/duml/    DUML v1 codec in C — byte-exact port of robomaster_web packages/core
-             (crc, frame, addressing, commands, telemetry), pinned by tests/
-src/net.c    UDP over the 3DS soc service (20020 cmd / 30030 proxy handshake)
-src/session.c session state machine — port of gateway RobotLink:
-             3f/d4 → 48/01 → 3f/d1 → 3f/19 → subs → ACTIVE, heartbeat, failsafe
-src/main.c   input mapping + citro2d HUD
-tests/       host harness + golden frames from dji_robomaster_re/tools/duml_codec.py
+src/swv2.{h,c}  sw_v2 packet layer + DUML v2 frames + the 12-byte stick
+                codec.  libctru-free, so tests/ compiles it directly
+src/swlink.c    stock session on UDP 10607: manage, 50 Hz stick stream,
+                flow-control acks, RX pump, failsafe
+src/session.c   bridge session on UDP 20020/30030: 3f/d4 → 48/01 → 3f/d1 →
+                3f/19 → subs → ACTIVE, heartbeat, failsafe
+src/duml/       DUML v1 codec in C — byte-exact port of robomaster_web
+                packages/core (crc, frame, addressing, commands, telemetry)
+src/net.c       UDP over the 3DS soc service; bind port + dst port per call
+                (10608→10607 stock, 10100→20020 bridge)
+src/main.c      input mapping, transport switch, citro2d HUD
+tests/          host harness; golden vectors from dji_robomaster_re/tools/
 ```
 
 ## References
 
-- `dji_robomaster_re` — reverse-engineering notes (NOTES/13, NOTES/14) and the
-  reference codec the tests are pinned against
-- `robomaster_web` — the web driving station this ports from
+- `dji_robomaster_re` — reverse-engineering notes. §1.4 sw_v2 packet layer,
+  §1.7 the app's session, §1.9 the actuation frame, the mask gate and the
+  channel map. Its `tools/sw_v2_client.py` is the reference this ports from.
+- `robomaster_web` — the web driving station this ports from, and where the
+  bus bridge lives

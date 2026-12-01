@@ -2,12 +2,22 @@
  * robomaster_3ds — DJI RoboMaster S1 driving station on Nintendo 3DS.
  *
  * Top screen: telemetry HUD. Bottom screen: control legend + session log.
- * Circle pad drives, C stick (or D-pad on old 3DS) aims the turret.
+ * Circle pad drives, C stick turns the chassis and pitches the turret.
  *
- * Transport: WiFi UDP to the on-robot DUML bus bridge
- * (robomaster_web/tools/duml_bus_bridge.py, UDP 20020/30030). The network
- * must already be saved in system settings: either join the robot's AP
- * (robot at 192.168.2.1) or a LAN where the bridge runs.
+ * Two transports, B switches between them:
+ *
+ *   STOCK (default) — the official app's own wireless protocol: UDP 10607,
+ *     sw_v2 packets carrying DUML v2 frames, actuated by the app's 00/01
+ *     stick frame. No robot-side install, no key, no SDK service
+ *     (src/swlink.c; dji_robomaster_re NOTES/14 §1.9). Join the robot's AP
+ *     or any LAN that reaches it.
+ *   BRIDGE — v1 DUML over the on-robot bus bridge (UDP 20020/30030,
+ *     src/session.c). Needs duml_bus_bridge.py deployed on the robot, so it
+ *     is the fallback; it does give the full SDK subject telemetry and the
+ *     shooter commands.
+ *
+ * The network must already be saved in system settings: join the robot's AP
+ * (robot at 192.168.2.1), or a LAN that reaches the robot / the bridge host.
  */
 #include <stdio.h>
 #include <string.h>
@@ -18,24 +28,29 @@
 
 #include "net.h"
 #include "session.h"
+#include "swlink.h"
+#include "swv2.h"
 #include "duml/addressing.h"
 #include "duml/commands.h"
 
-/* Robot address presets. SELECT cycles. Edit LAN_IP for your network. */
+/* Robot address presets. SELECT cycles. Edit STA_IP/LAN_IP for your network. */
 #define AP_IP   "192.168.2.1"   /* robot's own access point */
+#define STA_IP  "192.168.1.172" /* robot joined to your LAN (STA mode) */
 #define LAN_IP  "192.168.1.100" /* host running duml_bus_bridge.py on your LAN */
 
-#define TOP_W 400
-#define TOP_H 240
-#define BOT_W 320
-#define BOT_H 240
+static const char *IP_PRESET[] = { AP_IP, STA_IP, LAN_IP };
+static const char *IP_LABEL[] = { "AP", "STA", "bridge-host" };
+#define N_IP ((int)(sizeof IP_PRESET / sizeof IP_PRESET[0]))
 
 #define DEADZONE 30
-#define DRIVE_MAX 1.5f   /* m/s at full stick (spec allows 3.5) */
-#define TURN_MAX 150.0f  /* deg/s yaw */
-#define AIM_MAX  120.0f  /* turret deg/s */
+#define DRIVE_MAX 1.5f   /* m/s at full stick (SDK spec allows 3.5) */
+#define TURN_MAX 150.0f  /* deg/s yaw, bridge path */
+#define AIM_MAX  120.0f  /* turret deg/s, bridge path */
 
 static session_t sess;
+static swlink_t swl;
+static int use_stock = 1; /* 1 = UDP 10607 stock path, 0 = bus bridge */
+static int ip_index;
 static C2D_TextBuf gbuf;
 static C3D_RenderTarget *scr_top, *scr_bottom;
 
@@ -64,6 +79,55 @@ static void draw_text(float x, float y, float scale, u32 color, const char *fmt,
     C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, scale, scale, color);
 }
 
+/* Stock-path HUD: the 40/48 float set is all this link reports, and only its
+ * spread means anything — a tilted robot sits at a constant value, motion is
+ * the value changing (NOTES/14 §1.9). */
+static void render_top_stock(void) {
+    u32 white = C2D_Color32(235, 235, 235, 255);
+    u32 dim = C2D_Color32(150, 150, 150, 255);
+    u32 good = C2D_Color32(80, 220, 120, 255);
+    u32 warn = C2D_Color32(240, 200, 80, 255);
+    u32 hot = C2D_Color32(120, 200, 255, 255);
+
+    u64 now = osGetTime();
+    u64 rx_age = now - swl.last_rx_at;
+    u32 col = swlink_is_active(&swl) ? good : (swl.state == SW_IDLE ? dim : warn);
+
+    draw_text(4, 2, 0.42f, col, "S1 stock %s %s  rx %llums",
+              swl.robot_ip, swlink_state_name(&swl), (unsigned long long)rx_age);
+    draw_text(4, 17, 0.42f, hot, "link %04x  tx %d  rx %d  video %d",
+              swl.link_id, swl.n_tx, swl.n_rx, swl.n_stream);
+
+    float y = 34;
+    draw_text(4, y, 0.42f, swl.mask ? good : dim,
+              "STICK mask %u  ch0 %+5d ch1 %+5d", swl.mask, swl.off[0], swl.off[1]);
+    y += 15;
+    draw_text(4, y, 0.42f, swl.mask ? good : dim,
+              "      ch4 %+5d ch6 %+5d  (of +-%d)", swl.off[4], swl.off[6], STICK_TRAVEL);
+    y += 20;
+
+    if (swl.n4048) {
+        draw_text(4, y, 0.42f, white, "40/48 x%d  spread %.3f",
+                  swl.n4048, (double)swlink_translation_spread(&swl));
+        y += 15;
+        draw_text(4, y, 0.42f, white, "  lin %+6.3f %+6.3f",
+                  (double)swl.f[0], (double)swl.f[1]);
+        y += 15;
+        draw_text(4, y, 0.42f, dim, "  rot %+6.3f %+6.3f %+6.3f %+6.3f",
+                  (double)swl.f[3], (double)swl.f[4], (double)swl.f[5], (double)swl.f[6]);
+        y += 15;
+        if (swl.have12) {
+            char hex[40];
+            int n = 0;
+            for (int i = 0; i < 12; i++)
+                n += snprintf(hex + n, sizeof(hex) - n, "%02x", swl.last12[i]);
+            draw_text(4, y, 0.42f, dim, "  12B %s", hex);
+        }
+    } else {
+        draw_text(4, y, 0.42f, dim, "40/48 none - Y arms hdvt telemetry");
+    }
+}
+
 static void render_top(void) {
     const duml_telemetry_t *t = &sess.tel;
     u32 white = C2D_Color32(235, 235, 235, 255);
@@ -76,7 +140,7 @@ static void render_top(void) {
     u64 rx_age = now - sess.last_rx_at;
 
     draw_text(4, 2, 0.42f, session_is_active(&sess) ? good : (sess.state == ST_IDLE ? dim : warn),
-              "S1 %s  %s  rx %llums", sess.robot_ip, session_state_name(&sess),
+              "S1 bridge %s  %s  rx %llums", sess.robot_ip, session_state_name(&sess),
               (unsigned long long)rx_age);
 
     float y = 18;
@@ -133,28 +197,52 @@ static void render_top(void) {
     }
 }
 
-static void render_bottom(u32 held, u32 pressed) {
+static void render_bottom(u32 held) {
     u32 white = C2D_Color32(230, 230, 230, 255);
     u32 dim = C2D_Color32(140, 140, 140, 255);
     u32 hot = C2D_Color32(120, 200, 255, 255);
+    u32 bad = C2D_Color32(240, 90, 90, 255);
+    int connected = use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE;
 
-    draw_text(4, 2, 0.42f, hot, "RoboMaster S1 station");
-    draw_text(4, 17, 0.40f, dim, "pad:drive  cstick/dpad:turret");
-    draw_text(4, 31, 0.40f, dim, "X:gel  R:IR  Y:recenter  A:estop");
-    draw_text(4, 45, 0.40f, dim, "L:slow  START:%s  SELECT:ip",
-              sess.state == ST_IDLE ? "connect" : "disconnect");
+    draw_text(4, 2, 0.42f, hot, "RoboMaster S1 station  [%s]",
+              use_stock ? "STOCK 10607" : "BRIDGE 20020");
+    draw_text(4, 17, 0.40f, dim, "pad:drive  cstick:turn+pitch");
+    draw_text(4, 31, 0.40f, dim, "A:estop  L:slow  B:transport  SELECT:%s",
+              IP_LABEL[ip_index]);
+    if (use_stock)
+        draw_text(4, 45, 0.40f, dim, "Y:arm telemetry  START:%s",
+                  connected ? "disconnect" : "connect");
+    else
+        draw_text(4, 45, 0.40f, dim, "X:gel R:IR Y:recenter  START:%s",
+                  connected ? "disconnect" : "connect");
 
     draw_text(4, 64, 0.40f, dim, "log:");
-    for (int i = 0; i < SESSION_LOG_LINES; i++) {
-        int idx = (sess.log_head + i) % SESSION_LOG_LINES;
-        if (sess.log[idx][0])
-            draw_text(4, 78 + i * 14, 0.40f, white, "%s", sess.log[idx]);
+    int nlog = use_stock ? SWLINK_LOG_LINES : SESSION_LOG_LINES;
+    for (int i = 0; i < nlog; i++) {
+        const char *line;
+        if (use_stock)
+            line = swl.log[(swl.log_head + i) % SWLINK_LOG_LINES];
+        else
+            line = sess.log[(sess.log_head + i) % SESSION_LOG_LINES];
+        if (line[0])
+            draw_text(4, 78 + i * 14, 0.40f, white, "%s", line);
     }
 
-    if (pressed & KEY_START) draw_text(240, 2, 0.40f, hot, "[START]");
     if (held & KEY_L) draw_text(4, 170, 0.40f, hot, "SLOW MODE");
-    if (sess.state == ST_FAILSAFE)
-        draw_text(4, 210, 0.45f, C2D_Color32(240, 90, 90, 255), "FAILSAFE - robot zeroed");
+    if (held & KEY_A) draw_text(120, 170, 0.40f, bad, "E-STOP");
+    if ((use_stock && swl.state == SW_FAILSAFE) || sess.state == ST_FAILSAFE)
+        draw_text(4, 210, 0.45f, bad, "FAILSAFE - sticks zeroed");
+}
+
+/* one transport is live at a time; switching closes the other cleanly */
+static void link_stop_all(void) {
+    if (swl.state != SW_IDLE) swlink_stop(&swl);
+    if (sess.state != ST_IDLE) session_stop(&sess);
+}
+
+static void link_start(void) {
+    if (use_stock) swlink_start(&swl);
+    else session_start(&sess);
 }
 
 int main(void) {
@@ -190,7 +278,8 @@ int main(void) {
         goto cleanup_netfail;
     }
 
-    session_init(&sess, AP_IP);
+    session_init(&sess, IP_PRESET[ip_index]);
+    swlink_init(&swl, IP_PRESET[ip_index]);
 
     u32 fire_cooldown = 0;
     u64 recenter_at = 0;
@@ -203,42 +292,64 @@ int main(void) {
 
         /* ---- control ---- */
         if (pressed & KEY_START) {
-            if (sess.state == ST_IDLE) session_start(&sess);
-            else session_stop(&sess);
+            if (use_stock ? swl.state == SW_IDLE : sess.state == ST_IDLE)
+                link_start();
+            else
+                link_stop_all();
         }
         if (pressed & KEY_SELECT) {
-            const char *next = strcmp(sess.robot_ip, AP_IP) == 0 ? LAN_IP : AP_IP;
-            bool was = session_is_active(&sess) || sess.state != ST_IDLE;
-            session_stop(&sess);
-            snprintf(sess.robot_ip, sizeof(sess.robot_ip), "%s", next);
-            if (was) session_start(&sess);
+            ip_index = (ip_index + 1) % N_IP;
+            bool was = (use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE);
+            link_stop_all();
+            snprintf(sess.robot_ip, sizeof(sess.robot_ip), "%s", IP_PRESET[ip_index]);
+            snprintf(swl.robot_ip, sizeof(swl.robot_ip), "%s", IP_PRESET[ip_index]);
+            if (was) link_start();
+        }
+        if (pressed & KEY_B) {
+            link_stop_all();
+            use_stock = !use_stock;
         }
 
+        /* Circle pad: forward + strafe. C stick: chassis yaw + gimbal pitch —
+         * the app aims by rotating the chassis, and the stock stick frame has
+         * no gimbal-yaw channel (NOTES/14 §1.9 channel map). */
         circlePosition pad = { 0, 0 };
         hidCircleRead(&pad);
-        float vx = 0, vy = 0, wz = 0, gy = 0, gp = 0;
-        if (session_is_active(&sess)) {
-            float speed = (held & KEY_L) ? 0.4f : 1.0f;
-            vx = stick_norm(pad.dx) * DRIVE_MAX * speed;   /* pad up = forward */
-            vy = -stick_norm(pad.dy) * DRIVE_MAX * speed;  /* pad left = strafe left (+y) */
-            wz = -stick_norm(pad.dx) * TURN_MAX * speed;   /* pad right = yaw CW (-z) */
-            if (has_cstick) {
-                circlePosition cs = { 0, 0 };
-                hidCstickRead(&cs);
-                gy = -stick_norm(cs.dx) * AIM_MAX;  /* cstick right = yaw right */
-                gp = stick_norm(cs.dy) * AIM_MAX;   /* cstick up = pitch up */
-            } else {
-                if (held & KEY_DUP) gp = AIM_MAX;
-                if (held & KEY_DDOWN) gp = -AIM_MAX;
-                if (held & KEY_DLEFT) gy = AIM_MAX;
-                if (held & KEY_DRIGHT) gy = -AIM_MAX;
-            }
-            if (held & KEY_A) vx = vy = wz = gy = gp = 0; /* estop */
+        float fwd = -stick_norm(pad.dy);    /* pad up = forward */
+        float strafe = -stick_norm(pad.dx); /* pad left = strafe left */
+        float yaw = 0, pitch = 0;
+        if (has_cstick) {
+            circlePosition cs = { 0, 0 };
+            hidCstickRead(&cs);
+            yaw = stick_norm(cs.dx);   /* right = clockwise seen from above */
+            pitch = -stick_norm(cs.dy); /* up = head up */
+        } else {
+            if (held & KEY_DUP) pitch = 1.0f;
+            if (held & KEY_DDOWN) pitch = -1.0f;
+            if (held & KEY_DRIGHT) yaw = 1.0f;
+            if (held & KEY_DLEFT) yaw = -1.0f;
         }
-        session_keepalive(&sess, vx, vy, wz, gy, gp);
+        float speed = (held & KEY_L) ? 0.4f : 1.0f;
+        if (held & KEY_A) fwd = strafe = yaw = pitch = 0; /* e-stop */
+
+        if (use_stock) {
+            int16_t off[STICK_CHANNELS] = { 0 };
+            off[0] = (int16_t)(strafe * STICK_TRAVEL * speed); /* + = left */
+            off[1] = (int16_t)(fwd * STICK_TRAVEL * speed);    /* + = forward */
+            off[4] = (int16_t)(pitch * STICK_TRAVEL * speed);  /* + = up */
+            off[6] = (int16_t)(yaw * STICK_TRAVEL * speed);    /* + = clockwise */
+            swlink_stick(&swl, off);
+        } else if (session_is_active(&sess)) {
+            session_keepalive(&sess, fwd * DRIVE_MAX * speed,
+                              strafe * DRIVE_MAX * speed,
+                              -yaw * TURN_MAX * speed,  /* SDK z+ is CCW */
+                              0.0f, pitch * AIM_MAX * speed);
+        }
 
         u64 now = osGetTime();
-        if (session_is_active(&sess)) {
+        if (use_stock) {
+            if (pressed & KEY_Y) swlink_arm_telemetry(&swl);
+        } else if (session_is_active(&sess)) {
             if (pressed & KEY_X && now > fire_cooldown) {
                 duml_cmd_t c;
                 duml_cmd_fire(&c, 0, 1);
@@ -259,8 +370,13 @@ int main(void) {
             }
         }
 
-        session_tick(&sess);
-        session_pump_rx(&sess);
+        if (use_stock) {
+            swlink_tick(&swl);
+            swlink_pump_rx(&swl);
+        } else {
+            session_tick(&sess);
+            session_pump_rx(&sess);
+        }
 
         /* ---- render ---- */
         C2D_TextBufClear(gbuf);
@@ -268,13 +384,14 @@ int main(void) {
         C2D_TargetClear(scr_top, C2D_Color32(16, 16, 22, 255));
         C2D_TargetClear(scr_bottom, C2D_Color32(16, 16, 22, 255));
         C2D_SceneBegin(scr_top);
-        render_top();
+        if (use_stock) render_top_stock();
+        else render_top();
         C2D_SceneBegin(scr_bottom);
-        render_bottom(held, pressed);
+        render_bottom(held);
         C3D_FrameEnd(0);
     }
 
-    session_stop(&sess);
+    link_stop_all();
     rm3ds_net_exit();
 cleanup_netfail:
     if (has_cstick) irrstExit();

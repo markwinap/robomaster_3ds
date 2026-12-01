@@ -6,3 +6,4 @@ build/
 *.map
 tests/test_duml
 __pycache__/
+tests/test_swv2

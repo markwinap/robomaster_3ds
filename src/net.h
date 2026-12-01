@@ -1,8 +1,16 @@
 /*
- * UDP carrier over the 3DS soc service. The robot is reached either through
- * its AP (192.168.2.1) or through a LAN where the bus bridge runs; the
- * bridge listens on UDP 20020 (cmd) and 30030 (proxy handshake) —
- * robomaster_web/tools/duml_bus_bridge.py.
+ * UDP carrier over the 3DS soc service. Two robot transports ride it, and
+ * only the port pair differs:
+ *
+ *   stock wireless — UDP 10607, sw_v2 packets (src/swv2.c, src/swlink.c).
+ *       Nothing installed on the robot; bind our own port to 10608 like the
+ *       official app does. dji_robomaster_re NOTES/14 §1.9.
+ *   bus bridge — UDP 20020 (cmd) / 30030 (proxy handshake), v1 DUML frames
+ *       (src/session.c). Needs robomaster_web/tools/duml_bus_bridge.py
+ *       running on the robot, so it is the fallback.
+ *
+ * The robot is reached either through its AP (192.168.2.1) or through a LAN
+ * where the bridge runs.
  *
  * The 3DS cannot create a WiFi connection from homebrew: the user must have
  * saved the network in system settings (System Settings > Internet Settings)
@@ -15,19 +23,20 @@
 
 #define RM3DS_CMD_PORT   20020
 #define RM3DS_PROXY_PORT 30030
-#define RM3DS_CLIENT_PORT 10100 /* our bound source port, 10100-10500 per spec */
+#define RM3DS_CLIENT_PORT 10100 /* bridge path source port, 10100-10500 per spec */
 
 /* Allocates the soc buffer and brings up the socket service.
  * Returns 0 on success. */
 int rm3ds_net_init(void);
 void rm3ds_net_exit(void);
 
-/* Binds a UDP socket to RM3DS_CLIENT_PORT and remembers the robot address.
+/* Binds a UDP socket to local_port and remembers the robot address.
+ * Pass SWV2_CLIENT_PORT for the stock path, RM3DS_CLIENT_PORT for the bridge.
  * Returns 0 on success. */
-int rm3ds_udp_open(const char *robot_ip);
+int rm3ds_udp_open(const char *robot_ip, int local_port);
 void rm3ds_udp_close(void);
 
-/* Send to the robot's cmd port (20020) or proxy port (30030). */
+/* Send to a robot port: SWV2_PORT, RM3DS_CMD_PORT or RM3DS_PROXY_PORT. */
 int rm3ds_udp_send(int port, const uint8_t *buf, int len);
 
 /* Non-blocking receive. Returns payload length, 0 when nothing is waiting,

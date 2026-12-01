@@ -14,7 +14,7 @@
 
 static u32 *soc_buffer = NULL;
 static int sock = -1;
-static struct sockaddr_in robot_cmd, robot_proxy;
+static struct sockaddr_in robot_addr; /* port filled in per send */
 static int link_up;
 
 int rm3ds_net_init(void) {
@@ -38,7 +38,7 @@ void rm3ds_net_exit(void) {
     }
 }
 
-int rm3ds_udp_open(const char *robot_ip) {
+int rm3ds_udp_open(const char *robot_ip, int local_port) {
     rm3ds_udp_close();
     sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) return -1;
@@ -47,7 +47,7 @@ int rm3ds_udp_open(const char *robot_ip) {
     memset(&me, 0, sizeof(me));
     me.sin_family = AF_INET;
     me.sin_addr.s_addr = INADDR_ANY;
-    me.sin_port = htons(RM3DS_CLIENT_PORT);
+    me.sin_port = htons((unsigned short)local_port);
     if (bind(sock, (struct sockaddr *)&me, sizeof(me)) < 0) {
         closesocket(sock);
         sock = -1;
@@ -56,12 +56,10 @@ int rm3ds_udp_open(const char *robot_ip) {
     int fl = fcntl(sock, F_GETFL, 0);
     fcntl(sock, F_SETFL, fl | O_NONBLOCK);
 
-    memset(&robot_cmd, 0, sizeof(robot_cmd));
-    robot_cmd.sin_family = AF_INET;
-    robot_cmd.sin_addr.s_addr = inet_addr(robot_ip);
-    robot_cmd.sin_port = htons(RM3DS_CMD_PORT);
-    robot_proxy = robot_cmd;
-    robot_proxy.sin_port = htons(RM3DS_PROXY_PORT);
+    memset(&robot_addr, 0, sizeof(robot_addr));
+    robot_addr.sin_family = AF_INET;
+    robot_addr.sin_addr.s_addr = inet_addr(robot_ip);
+    robot_addr.sin_port = 0;
     link_up = 1;
     return 0;
 }
@@ -76,8 +74,9 @@ void rm3ds_udp_close(void) {
 
 int rm3ds_udp_send(int port, const uint8_t *buf, int len) {
     if (sock < 0) return -1;
-    struct sockaddr_in *to = (port == RM3DS_PROXY_PORT) ? &robot_proxy : &robot_cmd;
-    int n = sendto(sock, buf, (size_t)len, 0, (struct sockaddr *)to, sizeof(*to));
+    struct sockaddr_in to = robot_addr;
+    to.sin_port = htons((unsigned short)port);
+    int n = sendto(sock, buf, (size_t)len, 0, (struct sockaddr *)&to, sizeof(to));
     return n;
 }
 

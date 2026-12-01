@@ -1,0 +1,388 @@
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <3ds.h>
+#include "swlink.h"
+#include "net.h"
+
+/* The app's own session constants, from the captures (NOTES/14 §1.7/§1.9). */
+#define PKT_SRC_MOBILE 0x02
+#define PKT_DST_HDVT   0x09
+#define STICK_HZ       50
+#define STICK_PERIOD_MS (1000 / STICK_HZ)
+#define KA_PERIOD_MS   1000  /* the app's 1 Hz 00/3f */
+#define MANAGE_RETRY_MS 1500
+#define RX_TIMEOUT_MS  3000
+#define FAILSAFE_RETRY_MS 2000
+
+/* The app's hdvt setup burst, replayed byte-exact except for the frame seq.
+ * GUESS-grade individually: what was measured is that 40/48 telemetry flows
+ * with this burst and stops without it (NOTES/14 §1.9); which single frame
+ * arms it was never isolated.  The 48-byte 40/48 is a subject list — its
+ * entries decode to Battery, 0x00020009c4c59ac4 (not in the gen-B uuid
+ * table), MoveMode, Position and Velocity.  Deliberately left out: the
+ * 40/02 time sync to the FC (it writes the robot's clock) and everything
+ * addressed to the media host 0x28. */
+typedef struct {
+    uint8_t cmd_set, cmd_id, flags;
+    const uint8_t *payload;
+    int len;
+} arm_frame_t;
+
+static const uint8_t ARM_4048_A[] = { 0x01, 0x02, 0x00, 0x00, 0x00, 0x03 };
+static const uint8_t ARM_4048_B[] = { 0x04, 0x00, 0x02, 0x01 };
+static const uint8_t ARM_4048_LIST[] = {
+    0x03, 0x02, 0x01, 0x00, 0x00, 0x05,
+    0x9f, 0x22, 0x62, 0x68, 0x09, 0x00, 0x02, 0x00,
+    0xc4, 0x9a, 0xc5, 0xc4, 0x09, 0x00, 0x02, 0x00,
+    0xfd, 0x7b, 0x4c, 0x78, 0x09, 0x00, 0x02, 0x00,
+    0xce, 0xce, 0xb7, 0xee, 0x09, 0x00, 0x02, 0x00,
+    0x9c, 0x00, 0xa4, 0x49, 0x09, 0x00, 0x02, 0x00,
+    0x01, 0x00,
+};
+static const uint8_t ARM_403F_A[] = { 0x77, 0x03, 0x03, 0x01, 0x04, 0x01, 0x02, 0x01 };
+static const uint8_t ARM_403F_B[] = { 0x77, 0x01, 0x04, 0x01 };
+
+static const arm_frame_t ARM_FRAMES[] = {
+    { 0x40, 0x48, 0xc7, ARM_4048_A,   sizeof ARM_4048_A },
+    { 0x40, 0x48, 0x56, ARM_4048_B,   sizeof ARM_4048_B },
+    { 0x40, 0x48, 0xda, ARM_4048_LIST, sizeof ARM_4048_LIST },
+    { 0x40, 0x3f, 0x6d, ARM_403F_A,   sizeof ARM_403F_A },
+    { 0x40, 0x3f, 0x56, ARM_403F_B,   sizeof ARM_403F_B },
+};
+#define N_ARM ((int)(sizeof ARM_FRAMES / sizeof ARM_FRAMES[0]))
+
+/* used by swlink_stop(), which sits above them */
+static int send_frame(swlink_t *l, uint8_t cmd_set, uint8_t cmd_id,
+                      uint8_t flags, const uint8_t *payload, int len);
+
+static void slog(swlink_t *l, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(l->log[l->log_head], 72, fmt, ap);
+    va_end(ap);
+    l->log_head = (l->log_head + 1) % SWLINK_LOG_LINES;
+}
+
+static uint16_t rnd16(void) {
+    uint64_t t = svcGetSystemTick();
+    return (uint16_t)(t ^ (t >> 17) ^ (osGetTime() << 3));
+}
+
+void swlink_init(swlink_t *l, const char *robot_ip) {
+    memset(l, 0, sizeof *l);
+    l->state = SW_IDLE;
+    snprintf(l->robot_ip, sizeof l->robot_ip, "%s", robot_ip);
+    for (int i = 0; i < SWTEL_FLOATS; i++) {
+        l->fmin[i] = 1e30f;
+        l->fmax[i] = -1e30f;
+    }
+}
+
+/* Fresh session parameters. The robot starts a brand-new peer at zero, so the
+ * first counter must be small and non-zero, and the manage seq_field is the
+ * seed the robot adopts for all three channels. */
+static void reset_counters(swlink_t *l) {
+    l->link_id = 0x441d; /* the app's control link id; opaque, per-session */
+    l->manage_seqf = swv2_seq_field((uint16_t)(rnd16() & 0x1fff), 0);
+    if (swv2_seq_of(l->manage_seqf) == 0)
+        l->manage_seqf = swv2_seq_field(1, 0);
+    uint16_t base = swv2_seq_of(l->manage_seqf);
+    l->seq13 = (uint16_t)((base + 1) & 0x1fff);
+    l->prev_seqf = l->manage_seqf;
+    l->ctr = (uint16_t)((base >> 3) & 0xffff);
+    l->rx_stream = 0;
+    l->have_rx_stream = 0;
+    l->n_robot_ch = 0;
+    memset(l->robot_ch, 0, sizeof l->robot_ch);
+}
+
+void swlink_start(swlink_t *l) {
+    if (l->state != SW_IDLE)
+        return;
+    if (rm3ds_udp_open(l->robot_ip, SWV2_CLIENT_PORT) != 0) {
+        slog(l, "udp bind %d failed", SWV2_CLIENT_PORT);
+        return;
+    }
+    reset_counters(l);
+    l->state = SW_MANAGE;
+    l->retries = 0;
+    l->last_rx_at = l->last_manage_at = osGetTime();
+    slog(l, "manage -> %s:%d", l->robot_ip, SWV2_PORT);
+}
+
+void swlink_stop(swlink_t *l) {
+    /* One centred frame before we go silent. hdvt holds the last stick state
+     * until its own timer expires; a clean disconnect should not depend on
+     * that timer, and the idle frame is always safe to send. */
+    if (l->state == SW_ACTIVE || l->state == SW_FAILSAFE) {
+        int16_t zero[STICK_CHANNELS] = { 0 };
+        uint8_t pay[STICK_PAYLOAD_LEN];
+        stick_pack(zero, 0, pay);
+        send_frame(l, 0x00, 0x01, 0x20, pay, (int)sizeof pay);
+    }
+    rm3ds_udp_close();
+    l->state = SW_IDLE;
+    memset(l->off, 0, sizeof l->off);
+    l->mask = 0;
+    slog(l, "link closed");
+}
+
+/* Our three ack slots: the robot's own counters echoed back, with slot 0's
+ * tx/rx replaced by the last type-2 seq_field we received.  That substitution
+ * is the whole flow-control contract — without it the robot's 99-packet
+ * window closes and the link goes quiet (NOTES/14 §1.4.1). */
+static int ack_slots(swlink_t *l, swv2_channel_t *ch) {
+    int n = l->n_robot_ch > 0 ? l->n_robot_ch : SWV2_MAX_CHANNELS;
+    for (int i = 0; i < n; i++)
+        ch[i] = l->robot_ch[i];
+    if (l->have_rx_stream) {
+        ch[0].tx_seq = l->rx_stream;
+        ch[0].rx_seq = l->rx_stream;
+    }
+    return n;
+}
+
+/* One DUML v2 frame to hdvt, inside a type-4 control packet: header
+ * seq_field 0, the ack slots, then the frame.  This is exactly the shape the
+ * app's stick thread produces. */
+static int send_frame(swlink_t *l, uint8_t cmd_set, uint8_t cmd_id,
+                      uint8_t flags, const uint8_t *payload, int len) {
+    v2_frame_t f;
+    memset(&f, 0, sizeof f);
+    f.flags = flags;
+    f.from = PKT_SRC_MOBILE;
+    f.to = PKT_DST_HDVT;
+    f.seq = l->frame_seq++;
+    f.cmd_set = cmd_set;
+    f.cmd_id = cmd_id;
+    f.payload = payload;
+    f.payload_len = len;
+
+    uint8_t frame[128];
+    int fn = v2_encode(&f, frame, (int)sizeof frame);
+    if (fn <= 0)
+        return -1;
+
+    swv2_channel_t ch[SWV2_MAX_CHANNELS];
+    int n = ack_slots(l, ch);
+    uint8_t pkt[256];
+    int m = swv2_build_control(0, l->link_id, ch, n, frame, fn, pkt, (int)sizeof pkt);
+    if (m <= 0)
+        return -1;
+    if (rm3ds_udp_send(SWV2_PORT, pkt, m) <= 0)
+        return -1;
+    l->n_tx++;
+    l->last_tx_at = osGetTime();
+    return m;
+}
+
+static int send_manage(swlink_t *l) {
+    uint8_t pkt[64];
+    int m = swv2_build_manage(l->link_id, l->manage_seqf, pkt, (int)sizeof pkt);
+    if (m <= 0)
+        return -1;
+    if (rm3ds_udp_send(SWV2_PORT, pkt, m) <= 0)
+        return -1;
+    l->last_manage_at = osGetTime();
+    l->n_tx++;
+    return m;
+}
+
+void swlink_arm_telemetry(swlink_t *l) {
+    if (l->state != SW_ACTIVE)
+        return;
+    for (int i = 0; i < N_ARM; i++) {
+        const arm_frame_t *a = &ARM_FRAMES[i];
+        v2_frame_t f;
+        memset(&f, 0, sizeof f);
+        f.flags = a->flags;
+        f.from = PKT_SRC_MOBILE;
+        f.to = PKT_DST_HDVT;
+        f.seq = l->frame_seq++;
+        f.cmd_set = a->cmd_set;
+        f.cmd_id = a->cmd_id;
+        f.payload = a->payload;
+        f.payload_len = a->len;
+        uint8_t frame[128];
+        int fn = v2_encode(&f, frame, (int)sizeof frame);
+        if (fn <= 0)
+            continue;
+        uint16_t seqf = swv2_seq_field(l->seq13, 0);
+        uint8_t pkt[256];
+        int m = swv2_build_reliable(seqf, l->prev_seqf, l->ctr, l->link_id,
+                                    frame, fn, pkt, (int)sizeof pkt);
+        if (m <= 0)
+            continue;
+        rm3ds_udp_send(SWV2_PORT, pkt, m);
+        l->prev_seqf = seqf;
+        l->seq13 = (uint16_t)((l->seq13 + 1) & 0x1fff);
+        l->ctr = (uint16_t)(l->ctr + 1);
+        l->n_tx++;
+    }
+    slog(l, "armed hdvt telemetry");
+}
+
+void swlink_stick(swlink_t *l, const int16_t off[STICK_CHANNELS]) {
+    if (l->state != SW_ACTIVE && l->state != SW_FAILSAFE)
+        return;
+    uint64_t now = osGetTime();
+    if (now - l->last_tx_at < STICK_PERIOD_MS)
+        return;
+
+    int16_t cmd[STICK_CHANNELS];
+    if (l->state == SW_FAILSAFE)
+        memset(cmd, 0, sizeof cmd); /* the idle frame is the zero command */
+    else
+        memcpy(cmd, off, sizeof cmd);
+
+    uint8_t pay[STICK_PAYLOAD_LEN];
+    stick_pack(cmd, -1, pay); /* mask derived, as the app does */
+    memcpy(l->off, cmd, sizeof cmd);
+    l->mask = stick_mask_of(cmd);
+    send_frame(l, 0x00, 0x01, 0x20, pay, (int)sizeof pay);
+}
+
+/* --------------------------------------------------------------- rx path --- */
+
+static void note_floats(swlink_t *l, const uint8_t *p, int len) {
+    static const int off[SWTEL_FLOATS] = { 27, 31, 35, 39, 43, 47, 51, 55 };
+    for (int i = 0; i < SWTEL_FLOATS; i++) {
+        if (off[i] + 4 > len)
+            continue;
+        uint32_t bits = (uint32_t)p[off[i]] | ((uint32_t)p[off[i] + 1] << 8) |
+                        ((uint32_t)p[off[i] + 2] << 16) | ((uint32_t)p[off[i] + 3] << 24);
+        float v;
+        memcpy(&v, &bits, 4);
+        l->f[i] = v;
+        if (v < l->fmin[i]) l->fmin[i] = v;
+        if (v > l->fmax[i]) l->fmax[i] = v;
+    }
+    l->n4048++;
+}
+
+static void walk_frames(swlink_t *l, const uint8_t *p, int len) {
+    while (len > 0) {
+        v2_frame_t f;
+        int n = v2_decode(p, len, &f);
+        if (n <= 0)
+            break; /* not a frame / truncated: stop, do not hunt for SOF */
+        p += n;
+        len -= n;
+        l->n_frames++;
+        if (f.cmd_set == 0x40 && f.cmd_id == 0x48) {
+            if (f.payload_len >= 59)
+                note_floats(l, f.payload, f.payload_len);
+            else if (f.payload_len == 12) {
+                memcpy(l->last12, f.payload, 12);
+                l->have12 = 1;
+            }
+        }
+    }
+}
+
+void swlink_pump_rx(swlink_t *l) {
+    /* The robot floods this socket with 1472 B type-2 H.264 packets: a bare
+     * manage already streams video.  Draining is what keeps the flow-control
+     * counters honest, so drain a bounded number per frame and let the rest
+     * sit in the socket buffer rather than starving the input loop. */
+    uint8_t buf[1600];
+    for (int i = 0; i < 16; i++) {
+        int n = rm3ds_udp_recv(buf, (int)sizeof buf);
+        if (n <= 0)
+            return;
+        swv2_packet_t w;
+        if (!swv2_parse(buf, n, &w))
+            continue;
+        l->n_rx++;
+        l->last_rx_at = osGetTime();
+
+        if (w.type == SWV2_T_R2P_STREAM) {
+            if (w.link_id == l->link_id) {
+                l->rx_stream = w.seq_field;
+                l->have_rx_stream = 1;
+            }
+            l->n_stream++;
+            continue;
+        }
+        if (w.n_channels > 0) {
+            l->n_robot_ch = w.n_channels;
+            for (int k = 0; k < w.n_channels; k++)
+                l->robot_ch[k] = w.ch[k];
+        }
+        if (l->state == SW_MANAGE) {
+            l->state = SW_ACTIVE;
+            l->retries = 0;
+            l->last_ka_at = osGetTime();
+            slog(l, "session up link %04x", l->link_id);
+        }
+        walk_frames(l, w.frames, w.frames_len);
+    }
+}
+
+void swlink_tick(swlink_t *l) {
+    uint64_t now = osGetTime();
+
+    switch (l->state) {
+    case SW_MANAGE:
+        if (now - l->last_manage_at >= MANAGE_RETRY_MS) {
+            if (++l->retries >= 4) {
+                l->state = SW_FAILSAFE;
+                l->retries = 0;
+                l->last_zero_at = now;
+                slog(l, "no manage reply - robot not on 10607?");
+                break;
+            }
+            reset_counters(l);
+            send_manage(l);
+        }
+        break;
+
+    case SW_ACTIVE:
+        if (now - l->last_ka_at >= KA_PERIOD_MS) {
+            static const uint8_t KA[] = { 0x04, 0x01, 0x01, 0x01 };
+            send_frame(l, 0x00, 0x3f, 0x20, KA, (int)sizeof KA);
+            l->last_ka_at = now;
+        }
+        if (now - l->last_rx_at >= RX_TIMEOUT_MS) {
+            l->state = SW_FAILSAFE;
+            l->last_zero_at = now;
+            slog(l, "rx silence - failsafe");
+        }
+        break;
+
+    case SW_FAILSAFE:
+        /* keep the session warm with the centred frame, and re-open the
+         * robot-side session when it has clearly gone */
+        if (now - l->last_manage_at >= FAILSAFE_RETRY_MS) {
+            reset_counters(l);
+            send_manage(l);
+            l->state = SW_MANAGE;
+        }
+        break;
+
+    case SW_IDLE:
+    default:
+        break;
+    }
+}
+
+const char *swlink_state_name(const swlink_t *l) {
+    switch (l->state) {
+    case SW_IDLE: return "idle";
+    case SW_MANAGE: return "manage";
+    case SW_ACTIVE: return "ACTIVE";
+    case SW_FAILSAFE: return "FAILSAFE";
+    }
+    return "?";
+}
+
+int swlink_is_active(const swlink_t *l) { return l->state == SW_ACTIVE; }
+
+float swlink_translation_spread(const swlink_t *l) {
+    float a = l->fmax[0] - l->fmin[0];
+    float b = l->fmax[1] - l->fmin[1];
+    if (l->n4048 < 2)
+        return 0.0f;
+    return a > b ? a : b;
+}

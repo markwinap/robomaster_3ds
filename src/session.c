@@ -39,7 +39,7 @@ void session_init(session_t *s, const char *robot_ip) {
 
 void session_start(session_t *s) {
     if (s->state != ST_IDLE && s->state != ST_FAILSAFE) return;
-    if (rm3ds_udp_open(s->robot_ip) != 0) {
+    if (rm3ds_udp_open(s->robot_ip, RM3DS_CLIENT_PORT) != 0) {
         slog(s, "udp bind failed");
         return;
     }
