@@ -47,7 +47,10 @@ sw_v2 packet, one frame per stick sample at ~50 Hz. Payload is 12 bytes, a
 96-bit little-endian bitfield: channel *k* at bit `16+11k` (11 bits, centre
 1024), and **byte 1 bits 8–9 are an engaged-stick mask that gates actuation**
 — deflected channels with mask 0 are answered and ignored. The mask is
-derived from the offsets, so it is always 3 the moment any stick moves.
+derived from the offsets, so it is always 3 the moment any stick moves and 0
+when every channel is centred, matching the app's idle constant. (The web
+gateway instead sends a constant 3 while driving; both work, and constant 3 is
+the configuration driven on hardware — `dji_robomaster_re/NOTES/14_raw_protocol_spec.md` §1.9.)
 Channel map, measured on the ground:
 
 ```
