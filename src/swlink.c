@@ -8,6 +8,15 @@
 /* The app's own session constants, from the captures (NOTES/14 §1.7/§1.9). */
 #define PKT_SRC_MOBILE 0x02
 #define PKT_DST_HDVT   0x09
+/* Measured off the app, two captures (NOTES/14 §1.9, NOTES/18 §3): the app sends
+ * the stick frame at 48.4 Hz with a stick engaged (mask 1/2) and 12.1 Hz at mask
+ * 0.  50 Hz matches the active rate and is what robomaster_web's
+ * STICK_HZ_ACTIVE uses.  Deliberately NOT gated down to the idle rate here: in
+ * this port every type-4 packet carries the ack slots (send_frame), so the stick
+ * frame is also the flow-control ack that keeps hdvt's 99-packet window open
+ * under the 720p flood.  robomaster_web can idle at 11 Hz because it has a
+ * separate ack timer; adding that here is the prerequisite, and the 3DSX has
+ * never been run on hardware, so the safe choice is the higher rate. */
 #define STICK_HZ       50
 #define STICK_PERIOD_MS (1000 / STICK_HZ)
 #define KA_PERIOD_MS   1000  /* the app's 1 Hz RM/SPECIAL_CONTROL (3f/04) */
