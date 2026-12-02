@@ -41,7 +41,7 @@ typedef enum {
     ACT_YAW_RIGHT,   /* chassis yaw, clockwise          (stick ch6 positive) */
     ACT_PITCH_UP,    /* gimbal pitch up                 (stick ch4 positive) */
     ACT_PITCH_DOWN,  /* gimbal pitch down               (stick ch4 negative) */
-    ACT_FIRE,        /* stock path: bit 85 of the stick frame (NOTES/14 1.14) */
+    ACT_FIRE,        /* stock path: bit 85 of the stick frame (NOTES/14 §1.9) */
     ACT_ESTOP,       /* hold: every channel centred */
     ACT_SLOW,        /* hold: speed scaled down */
     ACT_CONNECT,     /* connect / disconnect the live link */
@@ -83,7 +83,7 @@ int key_act_from_name(const char *name);   /* -1 if unknown */
  * otherwise unused; with one, it stays free.  Fire defaults to ZR: it is the
  * only actuator on this transport besides the drivetrain, it is a trigger under
  * a finger that is not steering, and it needs a deliberate press (NOTES/14
- * 1.14 verified bit 85 fires the gel blaster).  The session keys keep the
+ * §1.9 verified bit 85 fires the gel blaster).  The session keys keep the
  * letters this build shipped with before mapping existed -- START connect,
  * SELECT address, B transport, L slow, A estop -- so muscle memory survives the
  * change. */

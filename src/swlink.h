@@ -136,7 +136,7 @@ void swlink_stick(swlink_t *l, const int16_t off[STICK_CHANNELS]);
 /* Same, with the fire button. Bit 85 of the stick payload is the trigger,
  * VERIFIED causally: setting it produced 18 SHOOT_EVENT reports and the
  * operator watched gel balls leave the launcher (dji_robomaster_re NOTES/14
- * 1.14). It is a level, not an edge: hold it and the launcher keeps feeding,
+ * §1.9). It is a level, not an edge: hold it and the launcher keeps feeding,
  * so the caller decides the duty cycle. */
 void swlink_stick_fire(swlink_t *l, const int16_t off[STICK_CHANNELS], int fire);
 

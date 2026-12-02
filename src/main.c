@@ -689,7 +689,7 @@ int main(void) {
             off[4] = (int16_t)(pitch * STICK_TRAVEL * speed);  /* + = up */
             off[6] = (int16_t)(yaw * STICK_TRAVEL * speed);    /* + = clockwise */
             /* Bit 85 is a level, not an edge: hold it and the launcher keeps
-             * feeding (NOTES/14 1.14). */
+             * feeding (NOTES/14 §1.9). */
             swlink_stick_fire(&swl, off, setup_open ? 0 : act_held(held, ACT_FIRE));
         } else if (session_is_active(&sess)) {
             session_keepalive(&sess, fwd * DRIVE_MAX * speed,

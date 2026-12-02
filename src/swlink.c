@@ -325,7 +325,7 @@ void swlink_stick_fire(swlink_t *l, const int16_t off[STICK_CHANNELS], int fire)
     uint8_t pay[STICK_PAYLOAD_LEN];
     /* Mask derived from the offsets, fire passed through: cmd_type 0x00 (REQ)
      * is what all 2322 app stick frames carry, and it is what drives the robot.
-     * Bit 85 is the trigger, verified live (NOTES/14 1.14). */
+     * Bit 85 is the trigger, verified live (NOTES/14 §1.9). */
     stick_pack(cmd, -1, fire, pay);
     memcpy(l->off, cmd, sizeof cmd);
     l->mask = stick_mask_of(cmd);
