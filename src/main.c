@@ -119,12 +119,12 @@ static void render_top_stock(void) {
         draw_text(4, y, 0.42f, dim, "      %+6.3f %+6.3f body",
                   (double)swl.f[SWTEL_VBODY_X], (double)swl.f[SWTEL_VBODY_Y]);
         y += 15;
-        if (swl.have11) {
-            char hex[40];
-            int n = 0;
-            for (int i = 0; i < 11; i++)
-                n += snprintf(hex + n, sizeof(hex) - n, "%02x", swl.last11[i]);
-            draw_text(4, y, 0.42f, dim, "  11B %s", hex);
+        if (swl.have_gimbal) {
+            /* 10 Hz, and pitch_cur is the angle ch4 commands: this is the line to
+             * read a gimbal calibration off, not the 1 Hz position estimate. */
+            draw_text(4, y, 0.42f, dim, "  gimbal x%d  pitch %+6.1f  yaw %+6.1f  chassis %+6.1f",
+                      swl.n_gimbal, (double)swl.gimbal.pitch_cur,
+                      (double)swl.gimbal.yaw_cur, (double)swl.gimbal.yaw_ground);
         }
     } else {
         draw_text(4, y, 0.42f, dim, "48/08 none - Y arms hdvt telemetry");

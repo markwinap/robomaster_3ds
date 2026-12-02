@@ -239,4 +239,29 @@ void stick_pack(const int16_t off[STICK_CHANNELS], int mask, int fire,
 int stick_unpack(const uint8_t in11[STICK_PAYLOAD_LEN], int16_t off[STICK_CHANNELS],
                  uint8_t *mask, int *fire);
 
+/* The other 48/08 subscription: gimbal_pos, 11 bytes, arriving at 10 Hz.  Layout
+ * is u8 sub_mode=0, u8 msg_id=0x0a, four i16 LE angles at 0.1 deg, then a flags
+ * byte.  Field order is the on-robot SDK's own (rm_ctrl.py:4276-4277), verified
+ * from our own driving: a ch4 deflection moved pitch_cur -19.7 -> +36.6 deg in
+ * ~0.3 s while pitch_ground tracked it and yaw_ground held.  This is the fast
+ * feedback on 10607 -- 10x the 62-byte motion report, and pitch_cur is the angle
+ * ch4 commands.  NOTES/14 §1.10.
+ *
+ * flags stays raw.  Only 0 and 2 are ever seen and they toggle at push rate, so
+ * the (return_center<<2)|option_mode reading in NOTES/14 §7 is unconfirmed: do
+ * not branch on it. */
+#define GIMBAL_PAYLOAD_LEN 11
+
+typedef struct {
+    float yaw_ground;   /* chassis yaw, ground frame, deg */
+    float pitch_cur;    /* gimbal pitch, chassis frame, deg: what ch4 commands */
+    float yaw_cur;      /* gimbal yaw, chassis frame, deg */
+    float pitch_ground; /* gimbal pitch, ground frame, deg */
+    uint8_t flags;
+} gimbal_pos_t;
+
+/* Returns 0 when the payload is not a gimbal_pos push (wrong length, or the
+ * sub_mode/msg_id header says it is the 62-byte motion subscription). */
+int gimbal_pos_decode(const uint8_t *payload, int len, gimbal_pos_t *out);
+
 #endif /* SWV2_H */

@@ -93,8 +93,9 @@ typedef struct {
     int n_tx, n_rx, n_stream, n_frames, n_data;
     float f[SWTEL_FLOATS];
     float fmin[SWTEL_FLOATS], fmax[SWTEL_FLOATS];
-    uint8_t last11[11];    /* the 11-byte 48/08 heartbeat shape, undecoded */
-    int have11;
+    gimbal_pos_t gimbal;      /* last 11-byte 48/08 push, decoded */
+    int have_gimbal;
+    int n_gimbal;
 
     char log[SWLINK_LOG_LINES][72];
     int log_head;

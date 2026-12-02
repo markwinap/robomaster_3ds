@@ -309,14 +309,14 @@ static void walk_frames(swlink_t *l, const uint8_t *p, int len) {
         p += n;
         len -= n;
         l->n_frames++;
-        /* VIRTUAL_BUS/DATA_ANALYSIS: the 62-byte motion frame at 1 Hz and the
-         * 11-byte heartbeat at ~10 Hz share one command id. */
+        /* VIRTUAL_BUS/DATA_ANALYSIS: two subscriptions share this command id --
+         * the 62-byte motion report at 1 Hz and the 11-byte gimbal_pos at 10 Hz. */
         if (f.cmd_set == 0x48 && f.cmd_id == 0x08) {
             if (f.payload_len >= 62)
                 note_floats(l, f.payload, f.payload_len);
-            else if (f.payload_len == 11) {
-                memcpy(l->last11, f.payload, 11);
-                l->have11 = 1;
+            else if (gimbal_pos_decode(f.payload, f.payload_len, &l->gimbal)) {
+                l->have_gimbal = 1;
+                l->n_gimbal++;
             }
         }
     }

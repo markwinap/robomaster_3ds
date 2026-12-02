@@ -392,6 +392,54 @@ static void test_connect_setup(void) {
     CHECK(add_msg == 2, "expected two ADD_MSG frames");
 }
 
+/* The 11-byte 48/08 push, pinned with the same capture frames the TypeScript port
+ * asserts in packages/core/test/swv2.test.ts. Both ports decode one wire format,
+ * so they share their golden vectors: if this test and that one ever disagree, the
+ * decode is wrong in both. NOTES/14 §1.10. */
+static void test_gimbal_pos(void) {
+    /* at rest (tel_idle.pcap): level robot, flags 2 */
+    static const uint8_t rest[11] = {
+        0x00, 0x0a, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf6, 0xff, 0x02
+    };
+    gimbal_pos_t g;
+    CHECK(gimbal_pos_decode(rest, (int)sizeof rest, &g), "the at-rest push must decode");
+    CHECK(g.yaw_ground > 0.59f && g.yaw_ground < 0.61f, "yaw_ground %.3f != 0.6", (double)g.yaw_ground);
+    CHECK(g.pitch_cur == 0.0f, "pitch_cur %.3f != 0", (double)g.pitch_cur);
+    CHECK(g.yaw_cur == 0.0f, "yaw_cur %.3f != 0", (double)g.yaw_cur);
+    CHECK(g.pitch_ground > -1.01f && g.pitch_ground < -0.99f,
+          "pitch_ground %.3f != -1", (double)g.pitch_ground);
+    CHECK(g.flags == 2, "flags %u != 2", g.flags);
+
+    /* mid-drive (calib.pcap): chassis turned 71.9 deg, gimbal pitched down */
+    static const uint8_t before[11] = {
+        0x00, 0x0a, 0xcf, 0x02, 0x77, 0xff, 0xf5, 0xff, 0x71, 0xff, 0x02
+    };
+    CHECK(gimbal_pos_decode(before, (int)sizeof before, &g), "the pre-command push must decode");
+    CHECK(g.yaw_ground > 71.8f && g.yaw_ground < 72.0f,
+          "yaw_ground %.3f != 71.9", (double)g.yaw_ground);
+    CHECK(g.pitch_cur > -13.8f && g.pitch_cur < -13.6f,
+          "pitch_cur %.3f != -13.7", (double)g.pitch_cur);
+
+    /* 0.3 s later with ch4 held: pitch_cur +36.6 deg, pitch_ground follows at
+     * 35.4. This pair is what names the fields -- it is our own drive. */
+    static const uint8_t after[11] = {
+        0x00, 0x0a, 0xa3, 0x02, 0x6e, 0x01, 0xd9, 0xff, 0x62, 0x01, 0x00
+    };
+    CHECK(gimbal_pos_decode(after, (int)sizeof after, &g), "the held push must decode");
+    CHECK(g.pitch_cur > 36.5f && g.pitch_cur < 36.7f,
+          "pitch_cur %.3f != 36.6", (double)g.pitch_cur);
+    CHECK(g.pitch_ground > 35.3f && g.pitch_ground < 35.5f,
+          "pitch_ground %.3f != 35.4", (double)g.pitch_ground);
+    CHECK(g.yaw_cur > -4.0f && g.yaw_cur < -3.8f, "yaw_cur %.3f != -3.9", (double)g.yaw_cur);
+
+    /* The 62-byte motion subscription is not a gimbal report, and a truncated
+     * frame is neither. Decoding either would put noise on the HUD. */
+    static const uint8_t motion[62] = { 0x00, 0x01 };
+    CHECK(!gimbal_pos_decode(motion, (int)sizeof motion, &g),
+          "the 62-byte motion push must not decode as gimbal_pos");
+    CHECK(!gimbal_pos_decode(rest, 10, &g), "a truncated push must not decode");
+}
+
 int main(void) {
     test_stick();
     test_frames();
@@ -399,6 +447,7 @@ int main(void) {
     test_packets();
     test_parse();
     test_connect_setup();
+    test_gimbal_pos();
     if (failures) {
         printf("\n%d sw_v2 check(s) FAILED\n", failures);
         return 1;

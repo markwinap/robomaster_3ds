@@ -276,3 +276,24 @@ int stick_unpack(const uint8_t in11[STICK_PAYLOAD_LEN], int16_t off[STICK_CHANNE
         *fire = (int)get_bits(in11, 85, 1);
     return 1;
 }
+
+/* Same command id as the 62-byte motion report, different subscription, so the
+ * header byte is what tells them apart -- a length check alone would let a HUD
+ * invent an angle out of a motion frame. */
+int gimbal_pos_decode(const uint8_t *payload, int len, gimbal_pos_t *out) {
+    if (len < GIMBAL_PAYLOAD_LEN)
+        return 0;
+    if (payload[0] != 0x00 || payload[1] != 0x0a)
+        return 0;
+    /* i16 LE at 0.1 deg, in the order the deployed SDK reads them */
+    static const int off[4] = { 2, 4, 6, 8 };
+    float *dst[4] = { &out->yaw_ground, &out->pitch_cur,
+                      &out->yaw_cur, &out->pitch_ground };
+    for (int i = 0; i < 4; i++) {
+        int16_t raw = (int16_t)((uint16_t)payload[off[i]] |
+                                ((uint16_t)payload[off[i] + 1] << 8));
+        *dst[i] = (float)raw / 10.0f;
+    }
+    out->flags = payload[10];
+    return 1;
+}

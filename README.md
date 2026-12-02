@@ -93,11 +93,13 @@ makes the robot allocate session state, and ack channel slot 0 must carry the
 | X / R | bridge only: fire gel / IR |
 
 Top screen: HUD. On the stock path that is the stick mask, the offsets being
-sent, and the `48/08` DATA_ANALYSIS position and velocity — **1 Hz**, so read the
-**spread over a phase**, not one sample: a tilted robot sits at a constant number,
-motion is that number changing, and the velocity keeps drifting for seconds after
-the robot stops. On the bridge path it is battery / velocity / attitude / gimbal /
-TOF / ESC / mode.
+sent, and both `48/08` subscriptions: the DATA_ANALYSIS position and velocity —
+**1 Hz**, so read the **spread over a phase**, not one sample, since a tilted robot
+sits at a constant number, motion is that number changing, and the velocity keeps
+drifting for seconds after the robot stops — plus `gimbal_pos` at **10 Hz**, which
+is the only fast feedback here and the angle `ch4` commands, so a gimbal response
+is readable directly off it. On the bridge path it is battery / velocity /
+attitude / gimbal / TOF / ESC / mode.
 Bottom screen: legend + link log.
 
 ## Safety model
