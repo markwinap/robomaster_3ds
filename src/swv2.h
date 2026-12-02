@@ -205,13 +205,15 @@ int v2_decode(const uint8_t *buf, int len, v2_frame_t *out);
  * There is no gimbal-yaw channel: the app turns the head by rotating the
  * chassis, which is why ch6 is a chassis axis.
  *
- * Bit 85 is the fire button.  In the app capture 155 of 2322 stick frames set
- * it, in 9 runs, and the robot pushed exactly 16 RM/SHOOT_EVENT (0x3f/0x50)
- * frames back; 141 of the 155 sit on mask 2, and 101 of them have every
- * channel centred, which is what a thumb-only tap looks like.  A drive-only
- * capture has 323 stick frames, zero bit-85, and zero SHOOT_EVENT.  The app
- * never sends RM/SHOOT_CMD (0x3f/0x51) at all.  Correlation is exact; the
- * one live send is still owed.
+ * Bit 85 is the fire button, VERIFIED causally from our own session: sending 100
+ * stick frames with byte 10 = 0x30 (idle 0x10 plus 0x20) made the robot push
+ * RM/SHOOT_EVENT (0x3f/0x50) 18 times over 2 s at ~9 Hz, payload 0000803f0100,
+ * and balls left the launcher; reproduced on a second boot.  In the app capture
+ * 155 of 2322 stick frames set it, in 9 runs, and the robot pushed exactly 16
+ * SHOOT_EVENT frames back; 141 of the 155 sit on mask 2, and 101 of them have
+ * every channel centred, which is what a thumb-only tap looks like.  A drive-only
+ * capture has 323 stick frames, zero bit-85, and zero SHOOT_EVENT.  The app never
+ * sends RM/SHOOT_CMD (0x3f/0x51) at all.  NOTES/14 §1.9.
  */
 #define STICK_PAYLOAD_LEN 11
 #define STICK_CMD_SET     0x01 /* SPECIAL */
@@ -222,6 +224,34 @@ int v2_decode(const uint8_t *buf, int len, v2_frame_t *out);
 #define STICK_MASK_TRANSLATE 1 /* bit0: ch0/ch1 held */
 #define STICK_MASK_TURRET    2 /* bit1: ch4/ch6 held */
 #define STICK_MASK_ALL       3
+
+/*
+   What full travel (offset +-660) actually buys, measured on the robot with each
+   channel held at fixed travel on a clear floor and read back from the robot's
+   own 10 Hz gimbal_pos push, translation by tape measure (NOTES/14 §1.11).  This
+   port commands offsets directly, so it needs these only to say what a stick
+   position means -- but they are the reason the L trigger halves travel rather
+   than, say, dividing by five.
+
+   They replace the SDK commands' wire maxima (3f/21: +-3.5 m/s, +-600 deg/s;
+   04/0c: 0-540 deg/s), which belong to the wired path and were never checked
+   against the stick frame: on this transport they are wrong by ~5x on
+   translation, 2.2x on yaw and 26x on gimbal pitch.
+
+   Two shape facts the numbers force, both relevant to a gamepad mapping:
+     - strafe is NOT a scaled copy of forward.  Same travel, ~4x less motion at
+       full deflection and nothing at all at 25% -- that axis has a wide deadband.
+       The app never sends ch0 alone above 27 counts; it mixes ch0 with ch1.
+     - yaw is non-linear: 25% travel is already 132 deg/s, 100% is 273 deg/s, so a
+       linear stick-to-deg/s mapping under-commands at mid-stick.  Translation by
+       contrast is close to linear.
+   Measured under the config our own 3f/09 arm write applies, one floor surface,
+   standing starts, 2-4 s holds; the translation figures are eyeball (+-20%).
+*/
+#define STICK_FULL_VX_M_S      0.65f  /* ch1, +-660 */
+#define STICK_FULL_STRAFE_M_S  0.15f  /* ch0, +-660 */
+#define STICK_FULL_WZ_DEG_S    273.0f /* ch6, +-660 */
+#define STICK_FULL_PITCH_DEG_S  21.0f /* ch4, +-660; gimbal stops near +38.8 deg */
 
 /* the app's idle constant: every channel centred, mask 0, fire clear */
 extern const uint8_t STICK_IDLE[STICK_PAYLOAD_LEN];
@@ -252,6 +282,12 @@ int stick_unpack(const uint8_t in11[STICK_PAYLOAD_LEN], int16_t off[STICK_CHANNE
  * not branch on it. */
 #define GIMBAL_PAYLOAD_LEN 11
 
+/* The rate the gimbal_pos subscription asks for and the robot delivers -- 10.3 Hz
+ * measured over 82 pushes on a live session (NOTES/14 §1.10).  It is the clock for
+ * turning a push count into a duration: the 62-byte motion report is only 1 Hz and
+ * is condition-gated, so this is the series to time a turn with. */
+#define GIMBAL_PUSH_HZ 10
+
 typedef struct {
     float yaw_ground;   /* chassis yaw, ground frame, deg */
     float pitch_cur;    /* gimbal pitch, chassis frame, deg: what ch4 commands */
@@ -259,6 +295,15 @@ typedef struct {
     float pitch_ground; /* gimbal pitch, ground frame, deg */
     uint8_t flags;
 } gimbal_pos_t;
+
+/* Wrap-corrected delta between two consecutive readings of a +-180 deg angle.
+ * yaw_ground is an i16 at 0.1 deg that wraps, so a plain subtraction across the
+ * wrap reports a ~360 deg jump -- and a rate taken from it is wrong by a whole
+ * turn.  Not hypothetical: the first chassis-yaw rate measured here read 39.5 deg/s
+ * when the truth was ~131 deg/s, and the retraction is recorded in NOTES/14 §1.11.
+ * Only valid between samples far apart relative to the range, which 10 Hz sampling
+ * gives (a measured 273 deg/s top rate is ~27 deg per push). */
+float swv2_unwrap_delta(float prev, float next);
 
 /* Returns 0 when the payload is not a gimbal_pos push (wrong length, or the
  * sub_mode/msg_id header says it is the 62-byte motion subscription). */

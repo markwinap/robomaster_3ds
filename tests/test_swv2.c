@@ -14,6 +14,7 @@
 #include "swv2.h"
 #include "duml/crc.h"
 #include "duml/connect_setup.h"
+#include "duml/arm_setup.h"
 #include "golden_swv2.h"
 
 static int failures;
@@ -392,6 +393,92 @@ static void test_connect_setup(void) {
     CHECK(add_msg == 2, "expected two ADD_MSG frames");
 }
 
+/* The actuation enable, shared with the TS port as generated data.  NOTES/14
+ * §1.9: a cold-booted hdvt answers a byte-perfect 01/04 stick frame and never
+ * moves until this write lands, and a power cycle clears it again -- so a table
+ * that drifts is a port that silently stops driving fresh robots.  There is no
+ * sha256 on the 3DS, so the payload is pinned with FNV-1a over its bytes, and the
+ * expected value was computed independently from captures/app_all.pcap. */
+static uint32_t struct_u32(const uint8_t *p, int at) {
+    return (uint32_t)p[at] | ((uint32_t)p[at + 1] << 8) | ((uint32_t)p[at + 2] << 16) |
+           ((uint32_t)p[at + 3] << 24);
+}
+
+static void test_arm_setup(void) {
+    CHECK(strcmp(ARM_SETUP_SHA,
+                 "69db32773c5c56b274fa4327daf6baa263cb7b50013835eb262cb8252e919193") == 0,
+          "ARM_SETUP_SHA drifted from the generated table");
+    CHECK(N_ARM_SETUP == 1, "arm table frame count changed");
+    const arm_frame_t *a = &ARM_SETUP[0];
+    CHECK(a->cmd_type == 0x40 && a->cmd_set == 0x3f && a->cmd_id == 0x09,
+          "arm frame is no longer 40/3f/09");
+    CHECK(a->receiver == 0x09, "arm frame no longer aimed at hdvt (0x09)");
+    /* The one field that decides whether the robot ever answers: type 5 is the
+     * only channel with acks, and a type-4 copy of these same bytes is silently
+     * ignored -- which is how this frame went unnoticed for so long. */
+    CHECK(a->pkt_type == SWV2_T_P2R_RELIABLE, "the arm frame must ride type 5");
+    CHECK(a->len == 236, "arm payload is %d bytes, want 236", a->len);
+    /* Three count-prefixed u32 record lists, NOTES/14 §1.9: 13 (id,value), then 5
+     * (id,value), then 5 (id,value,flag,ref).  The counts and the list offsets are
+     * pinned because the lists cross-reference each other -- L3's fourth field is
+     * an id from L2 -- so a truncated or shifted list is a corrupt write, not a
+     * partial one.  Which record carries the enable is still unknown, which is
+     * exactly why the blob is replayed verbatim rather than reconstructed. */
+    CHECK(struct_u32(a->payload, 0) == 13, "L1 count is %d, want 13",
+          (int)struct_u32(a->payload, 0));
+    CHECK(struct_u32(a->payload, 108) == 5, "L2 count is %d, want 5",
+          (int)struct_u32(a->payload, 108));
+    CHECK(struct_u32(a->payload, 152) == 5, "L3 count is %d, want 5",
+          (int)struct_u32(a->payload, 152));
+    CHECK(struct_u32(a->payload, 4) == 1001 && struct_u32(a->payload, 100) == 1033,
+          "L1 id range changed");
+    CHECK(struct_u32(a->payload, 112) == 1501, "L2 first id changed");
+    CHECK(struct_u32(a->payload, 156) == 1101, "L3 first id changed");
+    /* L3 binds a cap to an L2 id: 1101 -> 1502.  If that link breaks, the table
+     * no longer describes itself. */
+    CHECK(struct_u32(a->payload, 168) == 1502, "L3 -> L2 reference changed");
+    CHECK(a->payload[235] == 0x00 && a->payload[228] == 0x01, "tail bytes changed");
+    uint32_t h = 0x811c9dc5u;
+    for (int i = 0; i < a->len; i++)
+        h = (h ^ a->payload[i]) * 0x01000193u;
+    CHECK(h == 0x6e8811a9u, "arm payload FNV-1a is %08x, want 6e8811a9", h);
+}
+
+/* NOTES/14 §1.11: yaw_ground is an i16 at 0.1 deg that wraps at +-180, and the
+ * first chassis-yaw rate measured on this protocol was wrong by ~3x for exactly
+ * that reason (39.5 deg/s reported for a ~131 deg/s turn; retracted in the note).
+ * Same cases the TS port pins in packages/core/test/swv2.test.ts. */
+static void test_unwrap_delta(void) {
+    CHECK(swv2_unwrap_delta(179.5f, -179.5f) == 1.0f, "wrap +1 deg");
+    CHECK(swv2_unwrap_delta(-179.5f, 179.5f) == -1.0f, "wrap -1 deg");
+    CHECK(swv2_unwrap_delta(170.0f, -170.0f) == 20.0f, "wrap +20 deg");
+    CHECK(swv2_unwrap_delta(-170.0f, 170.0f) == -20.0f, "wrap -20 deg");
+    CHECK(swv2_unwrap_delta(10.0f, 12.0f) == 2.0f, "no wrap, positive");
+    CHECK(swv2_unwrap_delta(12.0f, 10.0f) == -2.0f, "no wrap, negative");
+    /* Six 10 Hz samples of a chassis spinning ~13 deg per push, through the wrap.
+     * The raw first-to-last difference is -330.9 deg; corrected it is +29.1. */
+    static const float raw[6] = { 168.2f, 174.9f, 179.8f, -176.1f, -169.4f, -162.7f };
+    float acc = raw[0];
+    for (int i = 1; i < 6; i++)
+        acc += swv2_unwrap_delta(raw[i - 1], raw[i]);
+    CHECK(acc > 197.25f && acc < 197.35f, "unwrapped end %.2f deg, want 197.3", acc);
+}
+
+/* What full stick travel buys, measured on hardware (NOTES/14 §1.11).  Pinned so
+ * a default cannot drift back to the SDK commands' wire maxima -- 3.5 m/s, 600
+ * deg/s, 540 deg/s -- which belong to the wired path and are ~5x / 2.2x / 26x too
+ * big on this transport. */
+static void test_measured_scale(void) {
+    CHECK(STICK_FULL_VX_M_S == 0.65f, "forward full-travel scale changed");
+    CHECK(STICK_FULL_STRAFE_M_S == 0.15f, "strafe scale changed");
+    CHECK(STICK_FULL_WZ_DEG_S == 273.0f, "yaw scale changed");
+    CHECK(STICK_FULL_PITCH_DEG_S == 21.0f, "gimbal pitch scale changed");
+    /* Strafe is not a scaled copy of forward: 4x weaker at full travel, and
+     * nothing at 25% travel, so it must stay a separate constant. */
+    CHECK(STICK_FULL_STRAFE_M_S * 4.0f < STICK_FULL_VX_M_S, "strafe/forward ratio changed");
+    CHECK(GIMBAL_PUSH_HZ == 10, "gimbal_pos push rate changed");
+}
+
 /* The 11-byte 48/08 push, pinned with the same capture frames the TypeScript port
  * asserts in packages/core/test/swv2.test.ts. Both ports decode one wire format,
  * so they share their golden vectors: if this test and that one ever disagree, the
@@ -447,7 +534,10 @@ int main(void) {
     test_packets();
     test_parse();
     test_connect_setup();
+    test_arm_setup();
     test_gimbal_pos();
+    test_unwrap_delta();
+    test_measured_scale();
     if (failures) {
         printf("\n%d sw_v2 check(s) FAILED\n", failures);
         return 1;

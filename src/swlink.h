@@ -97,6 +97,21 @@ typedef struct {
     int have_gimbal;
     int n_gimbal;
 
+    /* the per-boot actuation enable (3f/09) and the telemetry subscription:
+     * both are robot-global and a power cycle clears them, so every session has
+     * to make them again -- see swlink_arm_actuation() in swlink.c */
+    int armed;      /* the enable has gone out on this session */
+    int need_arm;   /* session just came up: send it on the next tick */
+    int n_arm;      /* enable frames sent */
+
+    /* chassis yaw integrated from the 10 Hz gimbal_pos push, wrap-corrected.
+     * yaw_ground is a +-180 deg angle, so this is the only yaw number on the
+     * link that may be differenced (NOTES/14 §1.11). */
+    float yaw_gnd_unwrapped;
+    uint64_t yaw_gnd_at;
+    float yaw_gnd_rate; /* deg/s across the last push */
+    int yaw_wrapped;    /* last push crossed +-180 */
+
     char log[SWLINK_LOG_LINES][72];
     int log_head;
 } swlink_t;
@@ -121,6 +136,18 @@ void swlink_stick(swlink_t *l, const int16_t off[STICK_CHANNELS]);
  * flowing. Opt-in: actuation does not need it, and the individual frames are
  * not individually verified — see the note in swlink.c. */
 void swlink_arm_telemetry(swlink_t *l);
+
+/* Send only the two VIRTUAL_BUS telemetry subscriptions from the connect table
+ * (48/01 ADD_NODE, 48/03 ADD_MSG x2, 48/04). Minimal writes into a robot we do
+ * not own, and enough to make 48/08 flow. NOTES/14 §1.10. */
+void swlink_subscribe(swlink_t *l);
+
+/* The actuation enable: 40/3f/09 + the 236-byte parameter write, from the
+ * generated ARM_SETUP table. A freshly powered-on robot answers a byte-perfect
+ * 01/04 stick frame and never moves until this lands, and a power cycle clears it
+ * again (NOTES/14 §1.9, verified on four boots). Sent on type 5, the only channel
+ * the robot acks. swlink_tick() does this by itself when a session comes up. */
+void swlink_arm_actuation(swlink_t *l);
 
 const char *swlink_state_name(const swlink_t *l);
 int swlink_is_active(const swlink_t *l);

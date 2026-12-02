@@ -5,6 +5,7 @@
 #include "swlink.h"
 #include "net.h"
 #include "duml/connect_setup.h"
+#include "duml/arm_setup.h"
 
 /* The app's own session constants, from the captures (NOTES/14 §1.7/§1.9). */
 #define PKT_SRC_MOBILE 0x02
@@ -111,6 +112,11 @@ static void reset_counters(swlink_t *l) {
     l->have_rx_stream = 0;
     l->n_robot_ch = 0;
     memset(l->robot_ch, 0, sizeof l->robot_ch);
+    /* A re-manage is a fresh robot-side session, and if the robot itself
+     * restarted the enable is gone with it, so arm again.  The write is an
+     * idempotent config push, so repeating it costs one frame. */
+    l->armed = 0;
+    l->need_arm = 0;
 }
 
 void swlink_start(swlink_t *l) {
@@ -206,6 +212,88 @@ static int send_manage(swlink_t *l) {
     return m;
 }
 
+/* Send one frame on the sw_v2 channel the app used for it.  Type 5 is the only
+ * channel the robot ever answers on, and it owns the sliding counters, so they
+ * advance exactly once per frame sent there; a type-4 copy of the same bytes is
+ * silently ignored (NOTES/14 §9).  Losing that distinction is how the actuation
+ * enable was missed for so long: the frame was being sent, and never acked. */
+static int send_on(swlink_t *l, uint8_t pkt_type, uint8_t cmd_type, uint8_t receiver,
+                   uint8_t cmd_set, uint8_t cmd_id, const uint8_t *payload, int len) {
+    v2_frame_t f;
+    memset(&f, 0, sizeof f);
+    f.cmd_type = cmd_type;
+    f.from = PKT_SRC_MOBILE;
+    f.to = receiver; /* not always hdvt: the media host is 0x28 */
+    f.seq = l->frame_seq++;
+    f.cmd_set = cmd_set;
+    f.cmd_id = cmd_id;
+    f.payload = payload;
+    f.payload_len = len;
+
+    uint8_t frame[512];
+    int fn = v2_encode(&f, frame, (int)sizeof frame);
+    if (fn <= 0)
+        return -1;
+
+    uint8_t pkt[600];
+    int m;
+    if (pkt_type == SWV2_T_P2R_RELIABLE) {
+        uint16_t seqf = swv2_seq_field(l->seq13, 0);
+        m = swv2_build_reliable(seqf, l->prev_seqf, l->ctr, l->link_id,
+                                frame, fn, pkt, (int)sizeof pkt);
+        if (m > 0) {
+            l->prev_seqf = seqf;
+            l->seq13 = (uint16_t)((l->seq13 + 1) & 0x1fff);
+            l->ctr = (uint16_t)(l->ctr + 1);
+        }
+    } else {
+        swv2_channel_t ch[SWV2_MAX_CHANNELS];
+        int n = ack_slots(l, ch);
+        m = swv2_build_control(0, l->link_id, ch, n, frame, fn, pkt,
+                               (int)sizeof pkt);
+    }
+    if (m <= 0)
+        return -1;
+    if (rm3ds_udp_send(SWV2_PORT, pkt, m) <= 0)
+        return -1;
+    l->n_tx++;
+    return m;
+}
+
+void swlink_arm_actuation(swlink_t *l) {
+    if (l->state != SW_ACTIVE && l->state != SW_FAILSAFE)
+        return;
+    int sent = 0;
+    for (int i = 0; i < N_ARM_SETUP; i++) {
+        const arm_frame_t *a = &ARM_SETUP[i];
+        if (send_on(l, a->pkt_type, a->cmd_type, a->receiver,
+                    a->cmd_set, a->cmd_id, a->payload, a->len) > 0)
+            sent++;
+    }
+    l->armed = sent > 0;
+    l->n_arm += sent;
+    /* Spelled out because the symptom of this frame missing is a robot that
+     * answers every stick frame and never moves -- which reads like a dead
+     * actuation path, not like a missing write. */
+    slog(l, "actuation armed: %d x %02x/%02x (%d B)", sent,
+         ARM_SETUP[0].cmd_set, ARM_SETUP[0].cmd_id, ARM_SETUP[0].len);
+}
+
+void swlink_subscribe(swlink_t *l) {
+    if (l->state != SW_ACTIVE && l->state != SW_FAILSAFE)
+        return;
+    int sent = 0;
+    for (int i = 0; i < N_CONNECT_SETUP; i++) {
+        const connect_frame_t *a = &CONNECT_SETUP[i];
+        if (a->cmd_set != 0x48)
+            continue; /* VIRTUAL_BUS only: no clock, no country code, no config */
+        if (send_on(l, a->pkt_type, a->cmd_type, a->receiver,
+                    a->cmd_set, a->cmd_id, a->payload, a->len) > 0)
+            sent++;
+    }
+    slog(l, "subscribed 48/08 x%d (1 Hz motion + 10 Hz gimbal)", sent);
+}
+
 void swlink_arm_telemetry(swlink_t *l) {
     if (l->state != SW_ACTIVE)
         return;
@@ -213,43 +301,8 @@ void swlink_arm_telemetry(swlink_t *l) {
         const connect_frame_t *a = &CONNECT_SETUP[i];
         if (skip_frame(a->cmd_set, a->cmd_id))
             continue;
-        v2_frame_t f;
-        memset(&f, 0, sizeof f);
-        f.cmd_type = a->cmd_type;
-        f.from = PKT_SRC_MOBILE;
-        f.to = a->receiver; /* not always hdvt: the media host is 0x28 */
-        f.seq = l->frame_seq++;
-        f.cmd_set = a->cmd_set;
-        f.cmd_id = a->cmd_id;
-        f.payload = a->payload;
-        f.payload_len = a->len;
-        uint8_t frame[512];
-        int fn = v2_encode(&f, frame, (int)sizeof frame);
-        if (fn <= 0)
-            continue;
-        uint8_t pkt[600];
-        int m;
-        if (a->pkt_type == SWV2_T_P2R_RELIABLE) {
-            /* Reliable channel: the only one the robot answers, and it owns the
-             * sliding counters, so they advance exactly once per frame sent. */
-            uint16_t seqf = swv2_seq_field(l->seq13, 0);
-            m = swv2_build_reliable(seqf, l->prev_seqf, l->ctr, l->link_id,
-                                    frame, fn, pkt, (int)sizeof pkt);
-            if (m > 0) {
-                l->prev_seqf = seqf;
-                l->seq13 = (uint16_t)((l->seq13 + 1) & 0x1fff);
-                l->ctr = (uint16_t)(l->ctr + 1);
-            }
-        } else {
-            swv2_channel_t ch[SWV2_MAX_CHANNELS];
-            int n = ack_slots(l, ch);
-            m = swv2_build_control(0, l->link_id, ch, n, frame, fn, pkt,
-                                   (int)sizeof pkt);
-        }
-        if (m <= 0)
-            continue;
-        rm3ds_udp_send(SWV2_PORT, pkt, m);
-        l->n_tx++;
+        send_on(l, a->pkt_type, a->cmd_type, a->receiver,
+                a->cmd_set, a->cmd_id, a->payload, a->len);
     }
     slog(l, "armed hdvt telemetry");
 }
@@ -314,9 +367,43 @@ static void walk_frames(swlink_t *l, const uint8_t *p, int len) {
         if (f.cmd_set == 0x48 && f.cmd_id == 0x08) {
             if (f.payload_len >= 62)
                 note_floats(l, f.payload, f.payload_len);
-            else if (gimbal_pos_decode(f.payload, f.payload_len, &l->gimbal)) {
-                l->have_gimbal = 1;
-                l->n_gimbal++;
+            else {
+                gimbal_pos_t g;
+                if (gimbal_pos_decode(f.payload, f.payload_len, &g)) {
+                    uint64_t now = osGetTime();
+                    /* Integrate chassis yaw with the wrap corrected.  A raw
+                     * first-to-last difference of yaw_ground under-reports a spin
+                     * by whole revolutions: the first yaw rate measured on this
+                     * protocol read 39.5 deg/s for a ~131 deg/s turn, and the
+                     * retraction is recorded in NOTES/14 §1.11. */
+                    if (l->n_gimbal == 0) {
+                        l->yaw_gnd_unwrapped = g.yaw_ground;
+                        l->yaw_gnd_at = now;
+                        l->yaw_gnd_rate = 0.0f;
+                    } else {
+                        float raw = g.yaw_ground - l->gimbal.yaw_ground;
+                        float d = swv2_unwrap_delta(l->gimbal.yaw_ground,
+                                                    g.yaw_ground);
+                        l->yaw_wrapped = d != raw;
+                        if (d > 100.0f || d < -100.0f) {
+                            /* More than a third of a turn in one push is not a
+                             * turn: at 10 Hz the measured maximum is ~27 deg per
+                             * sample, so this is the pose estimate jumping or the
+                             * robot having been restarted.  Re-anchor rather than
+                             * invent a spin. */
+                            l->yaw_gnd_unwrapped = g.yaw_ground;
+                            l->yaw_gnd_rate = 0.0f;
+                        } else {
+                            float dt = (float)(now - l->yaw_gnd_at) / 1000.0f;
+                            l->yaw_gnd_unwrapped += d;
+                            l->yaw_gnd_rate = dt > 0.0f ? d / dt : 0.0f;
+                        }
+                        l->yaw_gnd_at = now;
+                    }
+                    l->gimbal = g;
+                    l->have_gimbal = 1;
+                    l->n_gimbal++;
+                }
             }
         }
     }
@@ -355,6 +442,7 @@ void swlink_pump_rx(swlink_t *l) {
             l->state = SW_ACTIVE;
             l->retries = 0;
             l->last_ka_at = osGetTime();
+            l->need_arm = 1; /* next tick: enable + subscribe, before sticks matter */
             slog(l, "session up link %04x", l->link_id);
         }
         walk_frames(l, w.frames, w.frames_len);
@@ -380,6 +468,16 @@ void swlink_tick(swlink_t *l) {
         break;
 
     case SW_ACTIVE:
+        if (l->need_arm) {
+            l->need_arm = 0;
+            /* Order is the contract, not a style point: a cold-booted hdvt
+             * answers 01/04 and does nothing until the 3f/09 write lands, so it
+             * goes out before the stick stream has any effect, and the
+             * subscription follows so the 48/08 readout starts flowing (NOTES/14
+             * §1.9 -- manage, 3f/09, subscribe, sticks; nothing else is needed). */
+            swlink_arm_actuation(l);
+            swlink_subscribe(l);
+        }
         if (now - l->last_ka_at >= KA_PERIOD_MS) {
             static const uint8_t KA[] = { 0x01, 0x01, 0x01 };
             send_frame(l, V2_CMD_TYPE_REQ, 0x3f, 0x04, KA, (int)sizeof KA);

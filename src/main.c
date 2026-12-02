@@ -95,8 +95,8 @@ static void render_top_stock(void) {
 
     draw_text(4, 2, 0.42f, col, "S1 stock %s %s  rx %llums",
               swl.robot_ip, swlink_state_name(&swl), (unsigned long long)rx_age);
-    draw_text(4, 17, 0.42f, hot, "link %04x  tx %d  rx %d  video %d",
-              swl.link_id, swl.n_tx, swl.n_rx, swl.n_stream);
+    draw_text(4, 17, 0.42f, hot, "link %04x  tx %d  rx %d  video %d  arm %d",
+              swl.link_id, swl.n_tx, swl.n_rx, swl.n_stream, swl.n_arm);
 
     float y = 34;
     draw_text(4, y, 0.42f, swl.mask ? good : dim,
@@ -104,6 +104,17 @@ static void render_top_stock(void) {
     y += 15;
     draw_text(4, y, 0.42f, swl.mask ? good : dim,
               "      ch4 %+5d ch6 %+5d  (of +-%d)", swl.off[4], swl.off[6], STICK_TRAVEL);
+    y += 15;
+    /* What those offsets buy, at the measured full-travel response (NOTES/14
+     * §1.11): 660 counts is 0.65 m/s forward, 0.15 m/s strafe, 273 deg/s yaw and
+     * 21 deg/s gimbal.  Strafe is its own number because it is not a scaled copy
+     * of forward -- same travel, ~4x less motion, and nothing at 25% travel. */
+    draw_text(4, y, 0.42f, dim,
+              "  = %+.2f/%+.2f m/s  yaw %+5.0f  pitch %+5.0f deg/s",
+              (double)(swl.off[1] / (float)STICK_TRAVEL * STICK_FULL_VX_M_S),
+              (double)(swl.off[0] / (float)STICK_TRAVEL * STICK_FULL_STRAFE_M_S),
+              (double)(swl.off[6] / (float)STICK_TRAVEL * STICK_FULL_WZ_DEG_S),
+              (double)(swl.off[4] / (float)STICK_TRAVEL * STICK_FULL_PITCH_DEG_S));
     y += 20;
 
     if (swl.n_data) {
@@ -121,13 +132,20 @@ static void render_top_stock(void) {
         y += 15;
         if (swl.have_gimbal) {
             /* 10 Hz, and pitch_cur is the angle ch4 commands: this is the line to
-             * read a gimbal calibration off, not the 1 Hz position estimate. */
-            draw_text(4, y, 0.42f, dim, "  gimbal x%d  pitch %+6.1f  yaw %+6.1f  chassis %+6.1f",
+             * read a gimbal calibration off, not the 1 Hz position estimate.  The
+             * chassis yaw is the integrated, wrap-corrected one: yaw_ground itself
+             * wraps at +-180 deg, and reading it straight off the push is how a
+             * 131 deg/s turn got reported as 39.5 deg/s (NOTES/14 §1.11). */
+            draw_text(4, y, 0.42f, dim, "  gimbal x%d  pitch %+6.1f  yaw %+6.1f",
                       swl.n_gimbal, (double)swl.gimbal.pitch_cur,
-                      (double)swl.gimbal.yaw_cur, (double)swl.gimbal.yaw_ground);
+                      (double)swl.gimbal.yaw_cur);
+            y += 15;
+            draw_text(4, y, 0.42f, dim, "  chassis %+7.1f deg  %+6.1f deg/s%s",
+                      (double)swl.yaw_gnd_unwrapped, (double)swl.yaw_gnd_rate,
+                      swl.yaw_wrapped ? " wrapped" : "");
         }
     } else {
-        draw_text(4, y, 0.42f, dim, "48/08 none - Y arms hdvt telemetry");
+        draw_text(4, y, 0.42f, dim, "48/08 none - Y replays the hdvt setup");
     }
 }
 
@@ -213,7 +231,7 @@ static void render_bottom(u32 held) {
     draw_text(4, 31, 0.40f, dim, "A:estop  L:slow  B:transport  SELECT:%s",
               IP_LABEL[ip_index]);
     if (use_stock)
-        draw_text(4, 45, 0.40f, dim, "Y:arm telemetry  START:%s",
+        draw_text(4, 45, 0.40f, dim, "arm+sub auto  Y:hdvt setup  START:%s",
                   connected ? "disconnect" : "connect");
     else
         draw_text(4, 45, 0.40f, dim, "X:gel R:IR Y:recenter  START:%s",

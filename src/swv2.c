@@ -297,3 +297,14 @@ int gimbal_pos_decode(const uint8_t *payload, int len, gimbal_pos_t *out) {
     out->flags = payload[10];
     return 1;
 }
+
+/* See the header: the wrap correction that turns a spin into one continuous
+ * series.  Same convention as unwrapDelta() in the TS port's swv2.ts. */
+float swv2_unwrap_delta(float prev, float next) {
+    float d = next - prev;
+    while (d > 180.0f)
+        d -= 360.0f;
+    while (d < -180.0f)
+        d += 360.0f;
+    return d;
+}

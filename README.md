@@ -21,8 +21,9 @@ BRIDGE (fallback) 3DS ──UDP 20020/30030──► duml_bus_bridge.py (on the 
 The stock path is the default because it needs nothing on the robot: no
 script, no key, no SDK service, no firmware change. It is the app's own
 session, reproduced — one manage request on UDP 10607 allocates the peer
-session, and after that the app's actuation frame drives the robot. Verified
-live in `dji_robomaster_re/NOTES/14_raw_protocol_spec.md` §1.9.
+session, one `3f/09` parameter write enables actuation, three `48/*` frames
+subscribe telemetry, and after that the app's actuation frame drives the
+robot. Verified live in `dji_robomaster_re/NOTES/14_raw_protocol_spec.md` §1.9.
 
 The bridge path is the fallback because it needs `duml_bus_bridge.py` running
 on the robot (`robomaster_web/tools/deploy_bus_bridge.sh`). What it buys is
@@ -61,7 +62,30 @@ ch0 chassis strafe    + = left           ch6 chassis yaw    + = clockwise
 ch2 ch3 ch5  centred in the app, never decoded
 ```
 
-Travel is ±660 (the app's own measured range), and `L` scales it to 40%.
+Travel is ±660 (the app's own measured range). What that travel buys, measured
+on the robot and read back from its own 10 Hz `gimbal_pos` push (`NOTES/14`
+§1.11) — these are the numbers the HUD prints next to the offsets:
+
+```
+ch1  0.65 m/s      ch0  0.15 m/s      ch6  273 deg/s     ch4  21 deg/s
+```
+
+They are **not** the SDK commands' wire maxima (±3.5 m/s, ±600 deg/s, 0–540
+deg/s), which belong to the wired path and are ~5× / 2.2× / 26× too big here.
+Two shape facts follow: strafe is not a scaled copy of forward (same travel,
+~4× less motion, nothing at all at 25% travel — the app never sends `ch0` alone
+above 27 counts), and yaw is non-linear (25% travel is already 132 deg/s), so a
+linear stick mapping under-commands mid-stick. `L` scales travel to 40%.
+
+Before any of that moves the robot, one write has to land. A cold-booted hdvt
+answers a byte-perfect `01/04` and never moves until the app's `40/3f/09`
+parameter write (236 bytes, to hdvt `0x09`) has been replayed, and a power
+cycle clears it again — verified on four boots. `swlink_tick()` sends it by
+itself as soon as the session comes up, on packet type 5, which is the only
+channel the robot acks; a type-4 copy of the same bytes is silently ignored.
+The bytes live in `src/duml/arm_setup.h`, generated from a capture of the app's
+own session by `dji_robomaster_re/tools/gen_arm_setup.py`, and the test pins
+its digest so the two ports cannot drift.
 
 Two flow-control details decide whether a third-party client works at all,
 both handled in `src/swlink.c`: the manage request is the only packet that
@@ -89,17 +113,20 @@ makes the robot allocate session state, and ack channel slot 0 must carry the
 | B | switch transport: stock 10607 ↔ bridge 20020 |
 | START | connect / disconnect |
 | SELECT | cycle robot address preset |
-| Y | stock: arm hdvt `48/08` telemetry · bridge: recenter gimbal |
+| Y | stock: replay the app's full hdvt setup burst (opt-in extras) · bridge: recenter gimbal |
 | X / R | bridge only: fire gel / IR |
 
 Top screen: HUD. On the stock path that is the stick mask, the offsets being
-sent, and both `48/08` subscriptions: the DATA_ANALYSIS position and velocity —
-**1 Hz**, so read the **spread over a phase**, not one sample, since a tilted robot
-sits at a constant number, motion is that number changing, and the velocity keeps
-drifting for seconds after the robot stops — plus `gimbal_pos` at **10 Hz**, which
-is the only fast feedback here and the angle `ch4` commands, so a gimbal response
-is readable directly off it. On the bridge path it is battery / velocity /
-attitude / gimbal / TOF / ESC / mode.
+sent and what they mean in m/s and deg/s, and both `48/08` subscriptions: the
+DATA_ANALYSIS position and velocity — **1 Hz**, and **condition-gated**, so a
+missing 62-byte push is not a fault and the spread over a phase is the only
+readable number: a tilted robot sits at a constant number, motion is that
+number changing, and the velocity keeps drifting for seconds after it stops —
+plus `gimbal_pos` at **10 Hz**, which is the only fast feedback here and the
+angle `ch4` commands, so a gimbal response is readable directly off it. The chassis yaw on that line is integrated across pushes with
+the ±180° wrap corrected; `yaw_ground` itself wraps, and reading it straight is
+how a 131 deg/s turn once got reported as 39.5 deg/s (`NOTES/14` §1.11). On the
+bridge path it is battery / velocity / attitude / gimbal / TOF / ESC / mode.
 Bottom screen: legend + link log.
 
 ## Safety model
@@ -119,9 +146,12 @@ Bottom screen: legend + link log.
 
 The stock codec is pinned by golden vectors generated from the reference
 implementation that was verified on a real robot, and the 3DSX builds clean.
-**Live drive from the 3DS has not been run yet** — the robot was powered off.
-Expect the same behaviour the reference client shows, but confirm with small
-travel first (`L` for slow mode).
+The reference client drives a cold-booted robot with no app and no capture
+replay (`NOTES/14` §1.9), and this port now follows that same recipe — manage,
+`3f/09` enable, `48/*` subscribe, sticks — so the arming is not a manual step
+here either. **Live drive from the 3DS itself has still not been run** — the
+robot was powered off. Expect the reference client's behaviour, but confirm
+with small travel first (`L` for slow mode).
 
 ## Build
 
@@ -153,6 +183,10 @@ src/session.c   bridge session on UDP 20020/30030: 3f/d4 → 48/01 → 3f/d1 →
                 3f/19 → subs → ACTIVE, heartbeat, failsafe
 src/duml/       DUML v1 codec in C — byte-exact port of robomaster_web
                 packages/core (crc, frame, addressing, commands, telemetry)
+src/duml/connect_setup.h, src/duml/arm_setup.h
+                generated tables of frames captured from the official app's
+                session (gen_connect_setup.py, gen_arm_setup.py) — do not
+                hand-edit; regenerate, and the tests pin the digest
 src/net.c       UDP over the 3DS soc service; bind port + dst port per call
                 (10608→10607 stock, 10100→20020 bridge)
 src/main.c      input mapping, transport switch, citro2d HUD
