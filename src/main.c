@@ -1,10 +1,20 @@
 /*
  * robomaster_3ds — DJI RoboMaster S1 driving station on Nintendo 3DS.
  *
- * Top screen: telemetry HUD. Bottom screen: control legend + session log.
- * Circle pad drives, C stick turns the chassis and pitches the turret.
+ * Top screen: telemetry HUD + session log.  Bottom screen: the aim pad, drawn
+ * where it is so it can be found by feel, plus status.
  *
- * Two transports, B switches between them:
+ * Aiming is by finger, like the official Android app: the bottom screen has a
+ * circular pad whose **centre is neutral**, and the offset from the centre is
+ * the rate.  The circle pad drives; the C stick also aims, when the handheld
+ * has one.  Every other control is a remappable action (src/input.c), and on a
+ * machine with no working C stick — the original 2DS has none at all, and the
+ * original 3DS reads its nub through an IR pad that can fail to initialise —
+ * the D-pad takes yaw and pitch by default, so the robot can still be turned.
+ * Touch the MAP corner to rebind on the console; the map is saved to the SD
+ * card as plain text.
+ *
+ * Two transports, and the action bound to "link" switches between them:
  *
  *   STOCK (default) — the official app's own wireless protocol: UDP 10607,
  *     sw_v2 packets carrying DUML v2 frames, actuated by the app's
@@ -23,17 +33,22 @@
 #include <string.h>
 #include <stdarg.h>
 #include <math.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <3ds.h>
+#include <3ds/archive.h> /* archiveMountSdmc: this app has no appInit() */
 #include <citro2d.h>
 
 #include "net.h"
 #include "session.h"
 #include "swlink.h"
 #include "swv2.h"
+#include "input.h"
 #include "duml/addressing.h"
 #include "duml/commands.h"
 
-/* Robot address presets. SELECT cycles. Edit STA_IP/LAN_IP for your network. */
+/* Robot address presets. The "ip_next" action cycles them. Edit STA_IP/LAN_IP
+ * for your network. */
 #define AP_IP   "192.168.2.1"   /* robot's own access point */
 #define STA_IP  "192.168.1.172" /* robot joined to your LAN (STA mode) */
 #define LAN_IP  "192.168.1.100" /* host running duml_bus_bridge.py on your LAN */
@@ -47,12 +62,26 @@ static const char *IP_LABEL[] = { "AP", "STA", "bridge-host" };
 #define TURN_MAX 150.0f  /* deg/s yaw, bridge path */
 #define AIM_MAX  120.0f  /* turret deg/s, bridge path */
 
+/* Plain text on purpose: a mapping a player wants to keep can be written on a
+ * PC with no build involved, and a typo is reported on screen rather than
+ * silently ignored. */
+#define MAP_PATH "sdmc:/3ds/robomaster_3ds/keymap.txt"
+
 static session_t sess;
 static swlink_t swl;
 static int use_stock = 1; /* 1 = UDP 10607 stock path, 0 = bus bridge */
 static int ip_index;
 static C2D_TextBuf gbuf;
 static C3D_RenderTarget *scr_top, *scr_bottom;
+
+static keymap_t kmap;
+static int setup_open;          /* the on-console mapping screen */
+static int capture_act = -1;    /* row waiting for a button press */
+static int capture_slot;
+static int has_cstick;          /* nub present and readable */
+static int irrst_up;            /* irrst is initialised, so it must be exited */
+static aim_pad_t aim_pad;
+static char note[96];           /* one-line feedback: map saved, load errors */
 
 static float deadzone(float v) {
     return (v > -DEADZONE && v < DEADZONE) ? 0.0f : v;
@@ -64,6 +93,12 @@ static float stick_norm(s16 v) {
     if (f > 1.0f) f = 1.0f;
     if (f < -1.0f) f = -1.0f;
     return f;
+}
+
+static float clamp1(float v) {
+    if (v > 1.0f) return 1.0f;
+    if (v < -1.0f) return -1.0f;
+    return v;
 }
 
 static void draw_text(float x, float y, float scale, u32 color, const char *fmt, ...) {
@@ -79,10 +114,106 @@ static void draw_text(float x, float y, float scale, u32 color, const char *fmt,
     C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, scale, scale, color);
 }
 
+/* ------------------------------------------------------- button mapping -- */
+
+/* Our own button enum -> ctru key mask.  Kept here rather than in input.c so
+ * that file stays free of ctru and testable on a PC. */
+static u32 key_btn_bit(btn_t b) {
+    switch (b) {
+    case BTN_A:      return KEY_A;
+    case BTN_B:      return KEY_B;
+    case BTN_X:      return KEY_X;
+    case BTN_Y:      return KEY_Y;
+    case BTN_L:      return KEY_L;
+    case BTN_R:      return KEY_R;
+    case BTN_ZL:     return KEY_ZL;
+    case BTN_ZR:     return KEY_ZR;
+    case BTN_START:  return KEY_START;
+    case BTN_SELECT: return KEY_SELECT;
+    case BTN_DUP:    return KEY_DUP;
+    case BTN_DDOWN:  return KEY_DDOWN;
+    case BTN_DLEFT:  return KEY_DLEFT;
+    case BTN_DRIGHT: return KEY_DRIGHT;
+    default:         return 0;
+    }
+}
+
+static int act_held(u32 held, act_t a) {
+    u32 m = key_btn_bit(keymap_get(&kmap, a, 0)) | key_btn_bit(keymap_get(&kmap, a, 1));
+    return (held & m) != 0;
+}
+
+static int act_pressed(u32 pressed, act_t a) {
+    u32 m = key_btn_bit(keymap_get(&kmap, a, 0)) | key_btn_bit(keymap_get(&kmap, a, 1));
+    return (pressed & m) != 0;
+}
+
+/* A pair of bound buttons as one analog axis: holding both cancels out, which
+ * is what a player expects from two buttons standing in for a stick. */
+static float btn_axis(u32 held, act_t neg, act_t pos) {
+    float v = 0.0f;
+    if (act_held(held, pos)) v += 1.0f;
+    if (act_held(held, neg)) v -= 1.0f;
+    return v;
+}
+
+static void map_dir(void) {
+    /* mkdir on the 3DS returns -1/EEXIST for an existing directory, which is
+     * not an error here. */
+    mkdir("sdmc:/3ds", 0777);
+    mkdir("sdmc:/3ds/robomaster_3ds", 0777);
+}
+
+static void keymap_load(void) {
+    char buf[2048];
+    FILE *f = fopen(MAP_PATH, "rb");
+
+    keymap_default(&kmap, has_cstick);
+    if (!f) {
+        snprintf(note, sizeof note, "map: defaults (%s)",
+                 has_cstick ? "nub aims" : "D-pad aims, no nub");
+        return;
+    }
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    char err[56];
+    int bad = keymap_parse(&kmap, buf, err, sizeof err);
+    if (bad)
+        snprintf(note, sizeof note, "map: %d bad line(s): %s", bad, err);
+    else
+        snprintf(note, sizeof note, "map: loaded keymap.txt");
+}
+
+static void keymap_save(void) {
+    char buf[2048];
+    int n = keymap_format(&kmap, buf, sizeof buf);
+
+    if (n < 0) {
+        snprintf(note, sizeof note, "map: too big to save");
+        return;
+    }
+    map_dir();
+    FILE *f = fopen(MAP_PATH, "wb");
+    if (!f) {
+        snprintf(note, sizeof note, "map: cannot open %s (SD?)", MAP_PATH);
+        return;
+    }
+    size_t w = fwrite(buf, 1, (size_t)n, f);
+    fclose(f);
+    if (w != (size_t)n)
+        snprintf(note, sizeof note, "map: short write (%d/%d)", (int)w, n);
+    else
+        snprintf(note, sizeof note, "map: saved to SD");
+}
+
+/* ------------------------------------------------------------- HUD ------ */
+
 /* Stock-path HUD: the 48/08 DATA_ANALYSIS float set is all this link reports, and only its
  * spread means anything — a tilted robot sits at a constant value, motion is
- * the value changing (NOTES/14 §1.9). */
-static void render_top_stock(void) {
+ * the value changing (NOTES/14 §1.9).  Returns the next free line. */
+static float render_top_stock(void) {
     u32 white = C2D_Color32(235, 235, 235, 255);
     u32 dim = C2D_Color32(150, 150, 150, 255);
     u32 good = C2D_Color32(80, 220, 120, 255);
@@ -103,7 +234,8 @@ static void render_top_stock(void) {
               "STICK mask %u  ch0 %+5d ch1 %+5d", swl.mask, swl.off[0], swl.off[1]);
     y += 15;
     draw_text(4, y, 0.42f, swl.mask ? good : dim,
-              "      ch4 %+5d ch6 %+5d  (of +-%d)", swl.off[4], swl.off[6], STICK_TRAVEL);
+              "      ch4 %+5d ch6 %+5d  fire %d  (of +-%d)",
+              swl.off[4], swl.off[6], swl.fire, STICK_TRAVEL);
     y += 15;
     /* What those offsets buy, at the measured full-travel response (NOTES/14
      * §1.11): 660 counts is 0.65 m/s forward, 0.15 m/s strafe, 273 deg/s yaw and
@@ -143,13 +275,17 @@ static void render_top_stock(void) {
             draw_text(4, y, 0.42f, dim, "  chassis %+7.1f deg  %+6.1f deg/s%s",
                       (double)swl.yaw_gnd_unwrapped, (double)swl.yaw_gnd_rate,
                       swl.yaw_wrapped ? " wrapped" : "");
+            y += 15;
         }
     } else {
         draw_text(4, y, 0.42f, dim, "48/08 none - Y replays the hdvt setup");
+        y += 15;
     }
+    return y;
 }
 
-static void render_top(void) {
+/* Bridge-path HUD: the full SDK subject set.  Returns the next free line. */
+static float render_top(void) {
     const duml_telemetry_t *t = &sess.tel;
     u32 white = C2D_Color32(235, 235, 235, 255);
     u32 dim = C2D_Color32(150, 150, 150, 255);
@@ -215,44 +351,121 @@ static void render_top(void) {
         for (int i = 0; i < 8; i++)
             if ((t->saStatus.saFlags >> i) & 1) strncat(fl, names[i], 8);
         draw_text(4, y, 0.42f, t->saStatus.saFlags ? warn : dim, "%s", fl);
+        y += 15;
+    }
+    return y;
+}
+
+/* The session log lives on the top screen: the bottom screen is the aim pad's,
+ * and a finger has to be able to find the pad without covering text. */
+static void render_log(float y) {
+    u32 white = C2D_Color32(205, 205, 205, 255);
+    int nlog = use_stock ? SWLINK_LOG_LINES : SESSION_LOG_LINES;
+    int maxl = (int)((236.0f - y) / 13.0f);
+    if (maxl <= 0)
+        return;
+    if (maxl > nlog)
+        maxl = nlog;
+    for (int i = 0; i < maxl; i++) {
+        int idx = nlog - maxl + i; /* newest lines, oldest first */
+        const char *line = use_stock
+            ? swl.log[(swl.log_head + idx) % SWLINK_LOG_LINES]
+            : sess.log[(sess.log_head + idx) % SESSION_LOG_LINES];
+        if (line[0])
+            draw_text(4, y + i * 13, 0.38f, white, "%s", line);
     }
 }
 
-static void render_bottom(u32 held) {
-    u32 white = C2D_Color32(230, 230, 230, 255);
+/* Driving screen: the aim pad, drawn where it actually is.  Like the Android
+ * app's gimbal pad the centre is neutral, so the ring is the full-travel limit
+ * and the small ring is the deadzone — a player can see how far out they are. */
+static void render_bottom(u32 held, int aiming, float yaw, float pitch) {
     u32 dim = C2D_Color32(140, 140, 140, 255);
     u32 hot = C2D_Color32(120, 200, 255, 255);
     u32 bad = C2D_Color32(240, 90, 90, 255);
+    u32 good = C2D_Color32(80, 220, 120, 255);
+    u32 ring = C2D_Color32(70, 78, 100, 255);
+    u32 cross = C2D_Color32(52, 58, 76, 255);
     int connected = use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE;
+    float r = (float)aim_pad.saturate;
 
-    draw_text(4, 2, 0.42f, hot, "RoboMaster S1 station  [%s]",
+    draw_text(4, 2, 0.42f, hot, "S1 station [%s]",
               use_stock ? "STOCK 10607" : "BRIDGE 20020");
-    draw_text(4, 17, 0.40f, dim, "pad:drive  cstick:turn+pitch");
-    draw_text(4, 31, 0.40f, dim, "A:estop  L:slow  B:transport  SELECT:%s",
-              IP_LABEL[ip_index]);
-    if (use_stock)
-        draw_text(4, 45, 0.40f, dim, "arm+sub auto  Y:hdvt setup  START:%s",
-                  connected ? "disconnect" : "connect");
-    else
-        draw_text(4, 45, 0.40f, dim, "X:gel R:IR Y:recenter  START:%s",
-                  connected ? "disconnect" : "connect");
 
-    draw_text(4, 64, 0.40f, dim, "log:");
-    int nlog = use_stock ? SWLINK_LOG_LINES : SESSION_LOG_LINES;
-    for (int i = 0; i < nlog; i++) {
-        const char *line;
-        if (use_stock)
-            line = swl.log[(swl.log_head + i) % SWLINK_LOG_LINES];
-        else
-            line = sess.log[(sess.log_head + i) % SESSION_LOG_LINES];
-        if (line[0])
-            draw_text(4, 78 + i * 14, 0.40f, white, "%s", line);
+    /* The only way into the mapping screen without a keyboard, and it sits
+     * outside the pad circle so it cannot be hit by accident while aiming. */
+    C2D_DrawRectSolid(SETUP_BTN_X0, 2, 0.0f, 320 - SETUP_BTN_X0 - 2,
+                      SETUP_BTN_Y1 - 2, C2D_Color32(38, 44, 62, 255));
+    draw_text(SETUP_BTN_X0 + 6, 8, 0.40f, hot, "MAP");
+
+    draw_text(4, 17, 0.40f, aiming ? good : dim, "aim: %s   yaw %+5.2f pitch %+5.2f",
+              aiming ? "TOUCH" : (has_cstick ? "nub" : "buttons"),
+              (double)yaw, (double)pitch);
+    draw_text(4, 30, 0.40f, dim, "slow %s  estop %s  fire %s",
+              key_btn_name(keymap_get(&kmap, ACT_SLOW, 0)),
+              key_btn_name(keymap_get(&kmap, ACT_ESTOP, 0)),
+              key_btn_name(keymap_get(&kmap, ACT_FIRE, 0)));
+
+    /* rings and crosshair first, then the pointer on top */
+    C2D_DrawCircle(aim_pad.cx, aim_pad.cy, 0.0f, r, ring, ring, ring, ring);
+    C2D_DrawCircle(aim_pad.cx, aim_pad.cy, 0.0f, (float)aim_pad.deadzone + 1.0f,
+                   cross, cross, cross, cross);
+    C2D_DrawLine(aim_pad.cx - r, aim_pad.cy, cross, aim_pad.cx + r, aim_pad.cy,
+                 cross, 1.0f, 0.0f);
+    C2D_DrawLine(aim_pad.cx, aim_pad.cy - r, cross, aim_pad.cx, aim_pad.cy + r,
+                 cross, 1.0f, 0.0f);
+    if (aiming) {
+        u32 ptr = C2D_Color32(240, 200, 80, 255);
+        float ex = aim_pad.cx + yaw * r;
+        float ey = aim_pad.cy - pitch * r;
+        C2D_DrawLine(aim_pad.cx, aim_pad.cy, ptr, ex, ey, ptr, 2.0f, 0.0f);
+        C2D_DrawCircleSolid(ex, ey, 0.0f, 4.0f, ptr);
     }
 
-    if (held & KEY_L) draw_text(4, 170, 0.40f, hot, "SLOW MODE");
-    if (held & KEY_A) draw_text(120, 170, 0.40f, bad, "E-STOP");
+    float fy = aim_pad.cy + aim_pad.saturate + 6; /* below the ring */
+    draw_text(4, fy, 0.40f, dim, "%s  %s",
+              connected ? "connected" : "not connected", note);
+    if (act_held(held, ACT_SLOW)) draw_text(4, fy + 13, 0.40f, hot, "SLOW MODE");
+    if (act_held(held, ACT_ESTOP)) draw_text(120, fy + 13, 0.40f, bad, "E-STOP");
     if ((use_stock && swl.state == SW_FAILSAFE) || sess.state == ST_FAILSAFE)
-        draw_text(4, 210, 0.45f, bad, "FAILSAFE - sticks zeroed");
+        draw_text(4, 224, 0.45f, bad, "FAILSAFE - sticks zeroed");
+}
+
+/* The mapping screen.  Touch a row half, press a button, press SAVE. */
+static void render_setup(void) {
+    u32 white = C2D_Color32(230, 230, 230, 255);
+    u32 dim = C2D_Color32(140, 140, 140, 255);
+    u32 hot = C2D_Color32(120, 200, 255, 255);
+    u32 warn = C2D_Color32(240, 200, 80, 255);
+    static const char *keys[4] = { "SAVE", "RESET", "C-STICK", "EXIT" };
+
+    draw_text(4, 2, 0.42f, hot, "Buttons: touch a row, press a button");
+    draw_text(4, 17, 0.38f, dim, "left half primary, right half secondary");
+    draw_text(4, 30, 0.38f, dim, "press the bound button again to unbind it");
+
+    for (int a = 0; a < N_ACT; a++) {
+        float y = SETUP_ROW_Y0 + a * SETUP_ROW_H;
+        int on = capture_act == a;
+        if (on)
+            C2D_DrawRectSolid(0, y - 1, 0.0f, 320, SETUP_ROW_H - 1,
+                              C2D_Color32(52, 44, 22, 255));
+        draw_text(4, y, 0.40f, on ? warn : white, "%-11s", key_act_name((act_t)a));
+        draw_text(112, y, 0.40f, on ? warn : white, "%-8s",
+                  key_btn_name(keymap_get(&kmap, (act_t)a, 0)));
+        draw_text(176, y, 0.40f, on ? warn : dim, "%-8s",
+                  key_btn_name(keymap_get(&kmap, (act_t)a, 1)));
+        if (on)
+            draw_text(250, y, 0.40f, warn, "<- press");
+    }
+
+    int foot = SETUP_ROW_Y0 + N_ACT * SETUP_ROW_H;
+    for (int i = 0; i < 4; i++) {
+        C2D_DrawRectSolid(i * 80 + 2, foot + 1, 0.0f, 76, 13,
+                          C2D_Color32(38, 44, 62, 255));
+        draw_text(i * 80 + 10, foot + 2, 0.40f, hot, "%s", keys[i]);
+    }
+    draw_text(4, foot + 16, 0.38f, dim, "C stick %s   %s",
+              has_cstick ? "on" : "OFF (D-pad aims)", note);
 }
 
 /* one transport is live at a time; switching closes the other cleanly */
@@ -266,18 +479,50 @@ static void link_start(void) {
     else session_start(&sess);
 }
 
+/* The nub is the one control that may simply not be there: the original 2DS has
+ * no C stick at all, and an original 3DS reads it through an IR pad whose
+ * service can fail.  irrst succeeding is not proof the nub reports anything, so
+ * this is also a switch the player can flip when the readings look dead. */
+static void set_cstick(int want) {
+    if (!want) {
+        has_cstick = 0;
+        snprintf(note, sizeof note, "C stick off - D-pad aims");
+        return;
+    }
+    if (!irrst_up) {
+        if (R_FAILED(irrstInit())) {
+            snprintf(note, sizeof note, "C stick: irrst init failed");
+            return;
+        }
+        irrst_up = 1;
+    }
+    has_cstick = 1;
+    snprintf(note, sizeof note, "C stick on");
+}
+
 int main(void) {
     gfxInitDefault();
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
     C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
     C2D_Prepare();
-    gbuf = C2D_TextBufNew(2048);
+    gbuf = C2D_TextBufNew(4096);
     scr_top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     scr_bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
 
     hidInit();
-    /* C stick needs the IR service; absent on old 3DS — D-pad fallback */
-    bool has_cstick = R_SUCCEEDED(irrstInit());
+    irrst_up = R_SUCCEEDED(irrstInit());
+    has_cstick = irrst_up;
+    aim_pad_default(&aim_pad);
+
+    /* The button map is a plain-text file on the SD card.  There is no appInit()
+     * here, so sdmc:/ has to be mounted by hand: fsInit() plus the archive
+     * mount appInit would otherwise do.  Loaded after the nub check, because the
+     * default map depends on whether the nub is there. */
+    fsInit();
+    if (R_FAILED(archiveMountSdmc()))
+        snprintf(note, sizeof note, "SD not mounted - using default buttons");
+    else
+        keymap_load();
 
     if (rm3ds_net_init() != 0) {
         /* no saved WiFi connection: keep the HUD up and explain */
@@ -294,6 +539,8 @@ int main(void) {
                       "socInit failed - join the robot AP or your LAN");
             draw_text(10, 130, 0.45f, C2D_Color32(200, 200, 200, 255),
                       "in System Settings first, then relaunch.");
+            C2D_SceneBegin(scr_bottom);
+            draw_text(4, 100, 0.42f, C2D_Color32(160, 160, 160, 255), "%s", note);
             C3D_FrameEnd(0);
         }
         goto cleanup_netfail;
@@ -304,6 +551,7 @@ int main(void) {
 
     u32 fire_cooldown = 0;
     u64 recenter_at = 0;
+    int touch_was = 0;
 
     while (aptMainLoop()) {
         gspWaitForVBlank();
@@ -311,29 +559,101 @@ int main(void) {
         u32 held = hidKeysHeld();
         u32 pressed = hidKeysDown();
 
-        /* ---- control ---- */
-        if (pressed & KEY_START) {
-            if (use_stock ? swl.state == SW_IDLE : sess.state == ST_IDLE)
-                link_start();
-            else
-                link_stop_all();
-        }
-        if (pressed & KEY_SELECT) {
-            ip_index = (ip_index + 1) % N_IP;
-            bool was = (use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE);
-            link_stop_all();
-            snprintf(sess.robot_ip, sizeof(sess.robot_ip), "%s", IP_PRESET[ip_index]);
-            snprintf(swl.robot_ip, sizeof(swl.robot_ip), "%s", IP_PRESET[ip_index]);
-            if (was) link_start();
-        }
-        if (pressed & KEY_B) {
-            link_stop_all();
-            use_stock = !use_stock;
+        /* A tap is a touch that just started: without that edge a finger
+         * resting on the screen would keep re-selecting rows. */
+        touchPosition tp = { 0, 0 };
+        hidTouchRead(&tp);
+        int touching = (tp.px || tp.py);
+        int tap = touching && !touch_was;
+        touch_was = touching;
+
+        /* ---- the mapping screen takes the input while it is open ---- */
+        int consumed = 0;
+        if (setup_open) {
+            if (tap) {
+                setup_key_t k = setup_key_at(tp.px, tp.py);
+                int row = setup_row_at(tp.py);
+                if (k == SK_SAVE) {
+                    keymap_save();
+                    consumed = 1;
+                } else if (k == SK_RESET) {
+                    keymap_default(&kmap, has_cstick);
+                    capture_act = -1;
+                    snprintf(note, sizeof note, "defaults restored - press SAVE");
+                    consumed = 1;
+                } else if (k == SK_CSTICK) {
+                    set_cstick(!has_cstick);
+                    consumed = 1;
+                } else if (k == SK_EXIT) {
+                    setup_open = 0;
+                    capture_act = -1;
+                    consumed = 1;
+                } else if (row >= 0) {
+                    capture_act = row;
+                    capture_slot = setup_slot_at(tp.px);
+                    consumed = 1;
+                }
+            }
+            /* Capture: the next button press belongs to the armed row, not to
+             * the action it normally drives. */
+            if (capture_act >= 0 && !consumed) {
+                for (int b = BTN_A; b < N_BTN; b++) {
+                    if (!(pressed & key_btn_bit((btn_t)b)))
+                        continue;
+                    act_t a = (act_t)capture_act;
+                    if (keymap_get(&kmap, a, capture_slot) == (btn_t)b) {
+                        keymap_bind(&kmap, a, capture_slot, BTN_NONE);
+                        snprintf(note, sizeof note, "%s unbound - press SAVE",
+                                 key_act_name(a));
+                    } else {
+                        keymap_bind(&kmap, a, capture_slot, (btn_t)b);
+                        snprintf(note, sizeof note, "%s = %s - press SAVE",
+                                 key_act_name(a), key_btn_name((btn_t)b));
+                    }
+                    capture_act = -1;
+                    consumed = 1;
+                    break;
+                }
+            }
+        } else if (tap && setup_open_at(tp.px, tp.py)) {
+            setup_open = 1;
+            capture_act = -1;
         }
 
-        /* Circle pad: forward + strafe. C stick: chassis yaw + gimbal pitch —
-         * the app aims by rotating the chassis, and the stock stick frame has
-         * no gimbal-yaw channel (NOTES/14 §1.9 channel map). */
+        /* ---- session actions ---- */
+        if (!consumed) {
+            if (act_pressed(pressed, ACT_CONNECT)) {
+                if (use_stock ? swl.state == SW_IDLE : sess.state == ST_IDLE)
+                    link_start();
+                else
+                    link_stop_all();
+            }
+            if (act_pressed(pressed, ACT_IP_NEXT)) {
+                ip_index = (ip_index + 1) % N_IP;
+                int was = (use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE);
+                link_stop_all();
+                snprintf(sess.robot_ip, sizeof(sess.robot_ip), "%s", IP_PRESET[ip_index]);
+                snprintf(swl.robot_ip, sizeof(swl.robot_ip), "%s", IP_PRESET[ip_index]);
+                if (was) link_start();
+                snprintf(note, sizeof note, "target %s %s", IP_LABEL[ip_index],
+                         IP_PRESET[ip_index]);
+            }
+            if (act_pressed(pressed, ACT_LINK)) {
+                link_stop_all();
+                use_stock = !use_stock;
+            }
+            if (act_pressed(pressed, ACT_SETUP)) {
+                setup_open = !setup_open;
+                capture_act = -1;
+            }
+        }
+
+        /* ---- drive + aim ----
+         * Circle pad: forward + strafe.  Aim comes from the nub and/or the
+         * bound buttons, and a finger on the pad replaces both — the app aims
+         * by finger too, and the pad is the only analog aim device a nub-less
+         * handheld has.  The stock stick frame has no gimbal-yaw channel: the
+         * app aims by rotating the chassis (ch6), see NOTES/14 §1.9. */
         circlePosition pad = { 0, 0 };
         hidCircleRead(&pad);
         float fwd = -stick_norm(pad.dy);    /* pad up = forward */
@@ -342,16 +662,25 @@ int main(void) {
         if (has_cstick) {
             circlePosition cs = { 0, 0 };
             hidCstickRead(&cs);
-            yaw = stick_norm(cs.dx);   /* right = clockwise seen from above */
+            yaw = stick_norm(cs.dx);    /* right = clockwise seen from above */
             pitch = -stick_norm(cs.dy); /* up = head up */
-        } else {
-            if (held & KEY_DUP) pitch = 1.0f;
-            if (held & KEY_DDOWN) pitch = -1.0f;
-            if (held & KEY_DRIGHT) yaw = 1.0f;
-            if (held & KEY_DLEFT) yaw = -1.0f;
         }
-        float speed = (held & KEY_L) ? 0.4f : 1.0f;
-        if (held & KEY_A) fwd = strafe = yaw = pitch = 0; /* e-stop */
+        yaw += btn_axis(held, ACT_YAW_LEFT, ACT_YAW_RIGHT);
+        pitch += btn_axis(held, ACT_PITCH_DOWN, ACT_PITCH_UP);
+        yaw = clamp1(yaw);
+        pitch = clamp1(pitch);
+
+        float t_yaw = 0, t_pitch = 0;
+        int aiming = !setup_open &&
+                     aim_from_touch(tp.px, tp.py, &aim_pad, &t_yaw, &t_pitch);
+        if (aiming) {
+            yaw = t_yaw;
+            pitch = t_pitch;
+        }
+
+        float speed = act_held(held, ACT_SLOW) ? 0.4f : 1.0f;
+        if (act_held(held, ACT_ESTOP) || setup_open)
+            fwd = strafe = yaw = pitch = 0; /* opening the map stops the robot */
 
         if (use_stock) {
             int16_t off[STICK_CHANNELS] = { 0 };
@@ -359,7 +688,9 @@ int main(void) {
             off[1] = (int16_t)(fwd * STICK_TRAVEL * speed);    /* + = forward */
             off[4] = (int16_t)(pitch * STICK_TRAVEL * speed);  /* + = up */
             off[6] = (int16_t)(yaw * STICK_TRAVEL * speed);    /* + = clockwise */
-            swlink_stick(&swl, off);
+            /* Bit 85 is a level, not an edge: hold it and the launcher keeps
+             * feeding (NOTES/14 1.14). */
+            swlink_stick_fire(&swl, off, setup_open ? 0 : act_held(held, ACT_FIRE));
         } else if (session_is_active(&sess)) {
             session_keepalive(&sess, fwd * DRIVE_MAX * speed,
                               strafe * DRIVE_MAX * speed,
@@ -369,21 +700,27 @@ int main(void) {
 
         u64 now = osGetTime();
         if (use_stock) {
-            if (pressed & KEY_Y) swlink_arm_telemetry(&swl);
-        } else if (session_is_active(&sess)) {
-            if (pressed & KEY_X && now > fire_cooldown) {
+            /* Fixed key, not a binding: the hdvt VIRTUAL_BUS replay is a
+             * fallback for when 48/08 does not arrive on its own, and the
+             * automatic path is swlink_subscribe() inside swlink_tick(). */
+            if (!setup_open && (pressed & KEY_Y))
+                swlink_arm_telemetry(&swl);
+        } else if (session_is_active(&sess) && !setup_open) {
+            if (act_pressed(pressed, ACT_FIRE) && now > fire_cooldown) {
                 duml_cmd_t c;
                 duml_cmd_fire(&c, 0, 1);
                 session_send(&sess, &c, 1);
                 fire_cooldown = (u32)(now + 250);
             }
-            if (pressed & KEY_R && now > fire_cooldown) {
+            /* Bridge-only extras, not remappable: the IR blaster and the
+             * gimbal recenter command have no stock-path equivalent. */
+            if ((pressed & KEY_R) && now > fire_cooldown) {
                 duml_cmd_t c;
                 duml_cmd_fire(&c, 1, 1);
                 session_send(&sess, &c, 1);
                 fire_cooldown = (u32)(now + 250);
             }
-            if (pressed & KEY_Y && now > recenter_at && !sess.return_center) {
+            if ((pressed & KEY_Y) && now > recenter_at && !sess.return_center) {
                 duml_cmd_t c;
                 duml_cmd_gimbal_recenter(&c, session_next_action_id(&sess), 180, 0);
                 session_send(&sess, &c, 1);
@@ -405,17 +742,19 @@ int main(void) {
         C2D_TargetClear(scr_top, C2D_Color32(16, 16, 22, 255));
         C2D_TargetClear(scr_bottom, C2D_Color32(16, 16, 22, 255));
         C2D_SceneBegin(scr_top);
-        if (use_stock) render_top_stock();
-        else render_top();
+        render_log(use_stock ? render_top_stock() : render_top());
         C2D_SceneBegin(scr_bottom);
-        render_bottom(held);
+        if (setup_open)
+            render_setup();
+        else
+            render_bottom(held, aiming, yaw, pitch);
         C3D_FrameEnd(0);
     }
 
     link_stop_all();
     rm3ds_net_exit();
 cleanup_netfail:
-    if (has_cstick) irrstExit();
+    if (irrst_up) irrstExit();
     C2D_TextBufDelete(gbuf);
     C2D_Fini();
     C3D_Fini();

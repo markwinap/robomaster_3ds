@@ -307,7 +307,7 @@ void swlink_arm_telemetry(swlink_t *l) {
     slog(l, "armed hdvt telemetry");
 }
 
-void swlink_stick(swlink_t *l, const int16_t off[STICK_CHANNELS]) {
+void swlink_stick_fire(swlink_t *l, const int16_t off[STICK_CHANNELS], int fire) {
     if (l->state != SW_ACTIVE && l->state != SW_FAILSAFE)
         return;
     uint64_t now = osGetTime();
@@ -315,20 +315,27 @@ void swlink_stick(swlink_t *l, const int16_t off[STICK_CHANNELS]) {
         return;
 
     int16_t cmd[STICK_CHANNELS];
-    if (l->state == SW_FAILSAFE)
+    if (l->state == SW_FAILSAFE) {
         memset(cmd, 0, sizeof cmd); /* the idle frame is the zero command */
-    else
+        fire = 0;                   /* and it does not shoot either */
+    } else {
         memcpy(cmd, off, sizeof cmd);
+    }
 
     uint8_t pay[STICK_PAYLOAD_LEN];
-    /* Mask derived from the offsets, fire never held: what the app sends while
-     * its thumbs move.  cmd_type 0x00 (REQ) is what all 2322 app stick frames
-     * carry, and it is what drives the robot. */
-    stick_pack(cmd, -1, 0, pay);
+    /* Mask derived from the offsets, fire passed through: cmd_type 0x00 (REQ)
+     * is what all 2322 app stick frames carry, and it is what drives the robot.
+     * Bit 85 is the trigger, verified live (NOTES/14 1.14). */
+    stick_pack(cmd, -1, fire, pay);
     memcpy(l->off, cmd, sizeof cmd);
     l->mask = stick_mask_of(cmd);
+    l->fire = fire ? 1 : 0;
     send_frame(l, V2_CMD_TYPE_REQ, STICK_CMD_SET, STICK_CMD_ID,
                pay, (int)sizeof pay);
+}
+
+void swlink_stick(swlink_t *l, const int16_t off[STICK_CHANNELS]) {
+    swlink_stick_fire(l, off, 0);
 }
 
 /* --------------------------------------------------------------- rx path --- */

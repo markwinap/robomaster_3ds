@@ -4,7 +4,7 @@ Drive a DJI RoboMaster S1 from a modded Nintendo 3DS. A libctru homebrew app
 that speaks DJI's own wireless protocol over WiFi UDP — the 3DS counterpart of
 [robomaster_web](https://github.com/markwinap/robomaster_web).
 
-Two transports, switched live with **B**:
+Two transports, switched live with the `link` action (`B` by default):
 
 ```
 STOCK (default)  3DS ──UDP 10607──► dji_hdvt_uav on the S1
@@ -104,17 +104,67 @@ makes the robot allocate session state, and ack channel slot 0 must carry the
 
 ## Controls
 
+Everything except the two analog sticks is a **remappable action**, edited on
+the console (touch `MAP`) or on a PC as a text file. Defaults:
+
 | Input | Action |
 |---|---|
-| Circle pad | drive: forward + strafe |
-| C stick (New 3DS) / D-pad | chassis yaw + gimbal pitch (stock); turret yaw/pitch (bridge) |
+| Circle pad | drive: forward + strafe (always live, analog) |
+| Touch pad, bottom screen | **aim**: chassis yaw + gimbal pitch |
+| C stick | aim, same two axes, when the handheld has a working nub |
+| D-pad | aim — bound by default only when the nub is missing or dead |
+| ZR | fire — stock: bit 85 of the stick frame · bridge: gel blaster |
 | A | emergency stop (centred sticks / zero velocity) |
 | L | slow mode (40%) |
 | B | switch transport: stock 10607 ↔ bridge 20020 |
 | START | connect / disconnect |
 | SELECT | cycle robot address preset |
 | Y | stock: replay the app's full hdvt setup burst (opt-in extras) · bridge: recenter gimbal |
-| X / R | bridge only: fire gel / IR |
+| R | bridge only: fire IR |
+
+### Aiming by finger
+
+The bottom screen carries a circular pad whose **centre is neutral**, like the
+official Android app's gimbal pad: the offset from the centre is the rate, full
+travel at 70 px, nothing inside 8 px. It is drawn — ring at full travel, small
+ring at the deadzone, pointer at the current command — so it can be found by
+feel. A finger on the pad takes aim over the nub; a finger resting inside the
+deadzone holds the turret still rather than handing control back.
+
+The stock stick frame has **no gimbal-yaw channel**: the app aims by rotating
+the chassis (`ch6`) and so does this (`NOTES/14` §1.9).
+
+### No C stick
+
+The nub is the one control that may simply not be there — the original 2DS has
+no C stick at all, and an original 3DS reads its pad through an IR service that
+can fail to initialise — and with no aim input the robot cannot be turned. So:
+
+- if `irrstInit()` fails at boot, the D-pad is bound to the two aim axes;
+- `C-STICK` in the mapping screen toggles that at any time, which also covers a
+  nub that initialises fine but reads dead;
+- any aim axis can also be bound to any button.
+
+### Remapping
+
+Touch `MAP` (top-right corner, outside the pad) → touch the left or right half
+of a row to pick the action and the primary/secondary slot → press the button.
+Pressing the button already in that slot unbinds it. `SAVE` writes
+`sdmc:/3ds/robomaster_3ds/keymap.txt`; `RESET` restores the defaults. One button
+cannot drive two actions: binding it moves it rather than leaving both live,
+because a silently contested binding is indistinguishable from a dead button.
+
+The file is plain text and can be written on a PC:
+
+```
+fire = zr a
+yaw_left = left
+yaw_right = right
+```
+
+Unknown actions and unknown button words are counted and reported on screen — a
+typo that quietly does nothing is the worst failure mode on a console with no
+keyboard.
 
 Top screen: HUD. On the stock path that is the stick mask, the offsets being
 sent and what they mean in m/s and deg/s, and both `48/08` subscriptions: the
@@ -127,7 +177,8 @@ angle `ch4` commands, so a gimbal response is readable directly off it. The chas
 the ±180° wrap corrected; `yaw_ground` itself wraps, and reading it straight is
 how a 131 deg/s turn once got reported as 39.5 deg/s (`NOTES/14` §1.11). On the
 bridge path it is battery / velocity / attitude / gimbal / TOF / ESC / mode.
-Bottom screen: legend + link log.
+The link log is on the top screen too: the bottom screen belongs to the aim pad,
+and a finger must not have to cover the text to find it.
 
 ## Safety model
 
@@ -144,14 +195,19 @@ Bottom screen: legend + link log.
 
 ## Status
 
-The stock codec is pinned by golden vectors generated from the reference
-implementation that was verified on a real robot, and the 3DSX builds clean.
-The reference client drives a cold-booted robot with no app and no capture
-replay (`NOTES/14` §1.9), and this port now follows that same recipe — manage,
-`3f/09` enable, `48/*` subscribe, sticks — so the arming is not a manual step
-here either. **Live drive from the 3DS itself has still not been run** — the
-robot was powered off. Expect the reference client's behaviour, but confirm
-with small travel first (`L` for slow mode).
+Driven from a 3DS on real hardware: the 3DSX connects to a robot joined to the
+LAN (the `STA` address preset) and drives it. The stock recipe — manage →
+`3f/09` enable → `48/*` subscribe → 50 Hz sticks — runs unchanged from the
+handheld, the same sequence the reference client verified on a cold-booted robot
+with no app and no capture replay (`NOTES/14` §1.9, §1.12).
+
+The stock codec is pinned by golden vectors generated from that
+hardware-verified reference implementation, the mapping and aim maths by
+`tests/test_input.c`, and the 3DSX builds clean.
+
+Not yet confirmed on hardware: firing on the stock path from the 3DS (bit 85 is
+verified from the reference client, not from this app), and the aim pad's feel —
+the 70 px full travel and 8 px deadzone are chosen, not measured.
 
 ## Build
 
@@ -189,8 +245,13 @@ src/duml/connect_setup.h, src/duml/arm_setup.h
                 hand-edit; regenerate, and the tests pin the digest
 src/net.c       UDP over the 3DS soc service; bind port + dst port per call
                 (10608→10607 stock, 10100→20020 bridge)
-src/main.c      input mapping, transport switch, citro2d HUD
-tests/          host harness; golden vectors from dji_robomaster_re/tools/
+src/input.{h,c} the control layer: 11 remappable actions x 2 slots saved as a
+                plain-text file, the touch aim pad, and the mapping screen's
+                hit tests.  ctru-free, so tests/ compiles it directly
+src/main.c      session loop, transport switch, keymap load/save, citro2d HUD,
+                aim pad + mapping screen drawing
+tests/          host harness; golden vectors from dji_robomaster_re/tools/,
+                plus test_input.c for the mapping and aim maths
 ```
 
 ## References

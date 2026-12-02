@@ -7,3 +7,4 @@ build/
 tests/test_duml
 __pycache__/
 tests/test_swv2
+tests/test_input
