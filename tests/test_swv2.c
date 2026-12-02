@@ -13,6 +13,7 @@
 
 #include "swv2.h"
 #include "duml/crc.h"
+#include "duml/connect_setup.h"
 #include "golden_swv2.h"
 
 static int failures;
@@ -350,12 +351,54 @@ static void test_parse(void) {
     CHECK(swv2_parse(junk, (int)sizeof junk, &w) == 0, "junk parsed");
 }
 
+/* The connect sequence is generated data shared with the TS port, so the two
+ * copies can only drift by one side being regenerated. The digest is pinned here
+ * as a string (no sha256 on the 3DS) and the table's shape is checked, which
+ * catches the failure mode that actually matters: a table that no longer matches
+ * what the app sent, or that lost the packet-type field. */
+static void test_connect_setup(void) {
+    CHECK(strcmp(CONNECT_SETUP_SHA,
+                 "e654df4373dbdf0f60b699dda74d84f438acedad4220b87ab14bdb7ed0bd9a23") == 0,
+          "CONNECT_SETUP_SHA drifted from the generated table");
+    CHECK(N_CONNECT_SETUP == 36, "connect table frame count changed");
+    int bytes = 0, reliable = 0;
+    for (int i = 0; i < N_CONNECT_SETUP; i++) {
+        bytes += CONNECT_SETUP[i].len;
+        if (CONNECT_SETUP[i].pkt_type == SWV2_T_P2R_RELIABLE)
+            reliable++;
+        if (CONNECT_SETUP[i].len > 0)
+            CHECK(CONNECT_SETUP[i].payload != 0, "frame claims a payload with no bytes");
+    }
+    CHECK(bytes == 488, "connect table payload bytes changed");
+    /* Every connect frame the app sent rode the reliable channel. If a
+     * regeneration ever produces type-4 rows, that is a finding to read, not
+     * something to replay blindly: type-4 frames are never acked. */
+    CHECK(reliable == N_CONNECT_SETUP, "a connect frame no longer rides type 5");
+    /* The two telemetry subscriptions, spelled out because NOTES/14 §1.10 and the
+     * portal's telemetry both depend on them: msg_id 1 is the 62-byte motion
+     * report at 1 Hz, msg_id 0x0a is the 11-byte push at 10 Hz. */
+    int add_msg = 0;
+    for (int i = 0; i < N_CONNECT_SETUP; i++) {
+        if (CONNECT_SETUP[i].cmd_set != 0x48 || CONNECT_SETUP[i].cmd_id != 0x03)
+            continue;
+        add_msg++;
+        CHECK(CONNECT_SETUP[i].payload[1] == (add_msg == 1 ? 0x01 : 0x0a),
+              "ADD_MSG msg_id order changed");
+        /* freq is the last u16 of the payload */
+        const uint8_t *p = CONNECT_SETUP[i].payload + CONNECT_SETUP[i].len - 2;
+        CHECK(p[0] == (add_msg == 1 ? 0x01 : 0x0a) && p[1] == 0x00,
+              "ADD_MSG freq changed (1 Hz then 10 Hz)");
+    }
+    CHECK(add_msg == 2, "expected two ADD_MSG frames");
+}
+
 int main(void) {
     test_stick();
     test_frames();
     test_v2_real();
     test_packets();
     test_parse();
+    test_connect_setup();
     if (failures) {
         printf("\n%d sw_v2 check(s) FAILED\n", failures);
         return 1;

@@ -4,6 +4,7 @@
 #include <3ds.h>
 #include "swlink.h"
 #include "net.h"
+#include "duml/connect_setup.h"
 
 /* The app's own session constants, from the captures (NOTES/14 §1.7/§1.9). */
 #define PKT_SRC_MOBILE 0x02
@@ -24,53 +25,48 @@
 #define RX_TIMEOUT_MS  3000
 #define FAILSAFE_RETRY_MS 2000
 
-/* The app's hdvt setup burst, replayed byte-exact except for the frame seq and
- * the header crc8.  GUESS-grade individually: what was measured is that 48-set
- * DATA_ANALYSIS telemetry flows with this burst and stops without it
- * (NOTES/14 §1.9); which single frame arms it was never isolated.  The names
- * come from dji_sdk_src/robomaster/duml_cmdset.py: 48 is VIRTUAL_BUS, 3f is RM,
- * and the ids below are ADD_NODE / DEL_MSG / ADD_MSG.  The 48-byte ADD_MSG is a
- * subject list — its entries decode to Battery, 0x00020009c4c59ac4 (not in the
- * gen-B uuid table), MoveMode, Position and Velocity.  Deliberately left out:
- * the time sync to the FC (it writes the robot's clock) and everything
- * addressed to the media host 0x28.
+/* The app's connect sequence, replayed byte-exact except for the frame seq and
+ * the header crc8.  GENERATED, not typed: tools/gen_connect_setup.py in
+ * dji_robomaster_re reads it off captures/app_all.pcap and emits
+ * src/duml/connect_setup.h, and tests/test_swv2.c pins CONNECT_SETUP_SHA so a
+ * stale table fails a test instead of showing up as a robot that will not drive.
+ * The hand-typed table this replaces carried a junk "flags" field that was
+ * really the crc8 byte, and only a 3 s subset of the frames -- which was then
+ * measured insufficient, telemetry and acks both absent (NOTES/14 §1.9).
  *
- * Each payload here starts at what the app puts in the cmd_id byte, so the
- * table reads (cmd_type, cmd_set, cmd_id, payload...) and the payload excludes
- * the id.  VERIFIED against app_all.pcap: the stick frame and all three
- * VIRTUAL_BUS frames we emit are byte-identical to the app's apart from the
- * frame seq and crc16 — including the crc8 in byte 3, which comes out as the
- * app's own 0xc7 / 0x56 / 0xda.  Those are the values an earlier version of
- * this table carried in a "flags" field, copied out of the capture; the
- * encoder now computes them.  Only the RM/0x77 pair is ours, not the app's. */
+ * Each entry records the sw_v2 packet type the app put the frame on, and every
+ * connect frame rode type 5.  That is not decoration: the robot only ever
+ * answers frames sent there, and the reply comes back on type 3 with cmd_type |
+ * 0x80 (NOTES/14 §9).  A type-4 copy of the same bytes is silently ignored, so a
+ * port that loses this field looks correct and gets nothing.
+ *
+ * What NOT to replay is a decision, so it lives here and not in the generated
+ * data: regenerating the table from a new capture must never quietly add a clock
+ * write or a WiFi country-code change to what this port sends into a robot it
+ * does not own. */
 typedef struct {
-    uint8_t cmd_type, cmd_set, cmd_id;
-    const uint8_t *payload;
-    int len;
-} arm_frame_t;
+    uint8_t cmd_set, cmd_id;
+    const char *why;
+} skip_frame_t;
 
-static const uint8_t ARM_4801_NODE[] = { 0x02, 0x00, 0x00, 0x00, 0x03 };
-static const uint8_t ARM_4804_MSG[] = { 0x00, 0x02, 0x01 };
-static const uint8_t ARM_4803_LIST[] = {
-    0x02, 0x01, 0x00, 0x00, 0x05,
-    0x9f, 0x22, 0x62, 0x68, 0x09, 0x00, 0x02, 0x00,
-    0xc4, 0x9a, 0xc5, 0xc4, 0x09, 0x00, 0x02, 0x00,
-    0xfd, 0x7b, 0x4c, 0x78, 0x09, 0x00, 0x02, 0x00,
-    0xce, 0xce, 0xb7, 0xee, 0x09, 0x00, 0x02, 0x00,
-    0x9c, 0x00, 0xa4, 0x49, 0x09, 0x00, 0x02, 0x00,
-    0x01, 0x00,
+static const skip_frame_t SKIP_FRAMES[] = {
+    { 0x02, 0x54, "writes the camera clock from the phone's wall time" },
+    { 0x07, 0x30, "sets the WiFi country code (regulatory)" },
+    { 0x00, 0x32, "ATIVATE_CONFIG: config-file side effects" },
+    { 0x3f, 0xa3, "SCRIPT_CTRL: starts script machinery" },
+    { 0x3f, 0xb3, "PLAY_SOUND_TASK: makes the robot beep" },
+    { 0x3f, 0x19, "unnamed, to receiver 0x03: unknown effect" },
+    { 0x02, 0x34, "SET_ZOOM_PARAM: moves the camera lens" },
+    { 0x0a, 0xa3, "ENABLE_SDK_FUNC: toggles the on-robot SDK service" },
 };
-static const uint8_t ARM_3F77_A[] = { 0x03, 0x03, 0x01, 0x04, 0x01, 0x02, 0x01 };
-static const uint8_t ARM_3F77_B[] = { 0x01, 0x04, 0x01 };
+#define N_SKIP ((int)(sizeof SKIP_FRAMES / sizeof SKIP_FRAMES[0]))
 
-static const arm_frame_t ARM_FRAMES[] = {
-    { V2_CMD_TYPE_REQ_ACK, 0x48, 0x01, ARM_4801_NODE, sizeof ARM_4801_NODE },
-    { V2_CMD_TYPE_REQ_ACK, 0x48, 0x04, ARM_4804_MSG,  sizeof ARM_4804_MSG },
-    { V2_CMD_TYPE_REQ_ACK, 0x48, 0x03, ARM_4803_LIST, sizeof ARM_4803_LIST },
-    { V2_CMD_TYPE_REQ_ACK, 0x3f, 0x77, ARM_3F77_A,    sizeof ARM_3F77_A },
-    { V2_CMD_TYPE_REQ_ACK, 0x3f, 0x77, ARM_3F77_B,    sizeof ARM_3F77_B },
-};
-#define N_ARM ((int)(sizeof ARM_FRAMES / sizeof ARM_FRAMES[0]))
+static int skip_frame(uint8_t cmd_set, uint8_t cmd_id) {
+    for (int i = 0; i < N_SKIP; i++)
+        if (SKIP_FRAMES[i].cmd_set == cmd_set && SKIP_FRAMES[i].cmd_id == cmd_id)
+            return 1;
+    return 0;
+}
 
 /* used by swlink_stop(), which sits above them */
 static int send_frame(swlink_t *l, uint8_t cmd_type, uint8_t cmd_set,
@@ -213,32 +209,46 @@ static int send_manage(swlink_t *l) {
 void swlink_arm_telemetry(swlink_t *l) {
     if (l->state != SW_ACTIVE)
         return;
-    for (int i = 0; i < N_ARM; i++) {
-        const arm_frame_t *a = &ARM_FRAMES[i];
+    for (int i = 0; i < N_CONNECT_SETUP; i++) {
+        const connect_frame_t *a = &CONNECT_SETUP[i];
+        if (skip_frame(a->cmd_set, a->cmd_id))
+            continue;
         v2_frame_t f;
         memset(&f, 0, sizeof f);
         f.cmd_type = a->cmd_type;
         f.from = PKT_SRC_MOBILE;
-        f.to = PKT_DST_HDVT;
+        f.to = a->receiver; /* not always hdvt: the media host is 0x28 */
         f.seq = l->frame_seq++;
         f.cmd_set = a->cmd_set;
         f.cmd_id = a->cmd_id;
         f.payload = a->payload;
         f.payload_len = a->len;
-        uint8_t frame[128];
+        uint8_t frame[512];
         int fn = v2_encode(&f, frame, (int)sizeof frame);
         if (fn <= 0)
             continue;
-        uint16_t seqf = swv2_seq_field(l->seq13, 0);
-        uint8_t pkt[256];
-        int m = swv2_build_reliable(seqf, l->prev_seqf, l->ctr, l->link_id,
+        uint8_t pkt[600];
+        int m;
+        if (a->pkt_type == SWV2_T_P2R_RELIABLE) {
+            /* Reliable channel: the only one the robot answers, and it owns the
+             * sliding counters, so they advance exactly once per frame sent. */
+            uint16_t seqf = swv2_seq_field(l->seq13, 0);
+            m = swv2_build_reliable(seqf, l->prev_seqf, l->ctr, l->link_id,
                                     frame, fn, pkt, (int)sizeof pkt);
+            if (m > 0) {
+                l->prev_seqf = seqf;
+                l->seq13 = (uint16_t)((l->seq13 + 1) & 0x1fff);
+                l->ctr = (uint16_t)(l->ctr + 1);
+            }
+        } else {
+            swv2_channel_t ch[SWV2_MAX_CHANNELS];
+            int n = ack_slots(l, ch);
+            m = swv2_build_control(0, l->link_id, ch, n, frame, fn, pkt,
+                                   (int)sizeof pkt);
+        }
         if (m <= 0)
             continue;
         rm3ds_udp_send(SWV2_PORT, pkt, m);
-        l->prev_seqf = seqf;
-        l->seq13 = (uint16_t)((l->seq13 + 1) & 0x1fff);
-        l->ctr = (uint16_t)(l->ctr + 1);
         l->n_tx++;
     }
     slog(l, "armed hdvt telemetry");
