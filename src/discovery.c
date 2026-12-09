@@ -71,12 +71,67 @@ uint32_t disc_subnet_of(uint32_t our_ip)
     return our_ip & 0xFFFFFF00u;
 }
 
+/* The firmware's `encode` (NOTES/21 §21.1, dump out/dji_network_re/encode.txt):
+ * key = 7; buf[i] ^= key; key = ~((key + 7) ^ 0x4d).  Self-inverse, and the
+ * app's SimpleDecrypt is the same stream (key init 7, b = (b+7) ^ 0xB2 —
+ * ~x = x ^ 0xff and 0x4d ^ 0xff = 0xb2), so one routine serves both sides. */
+static void disc_xor_stream(uint8_t *buf, int len)
+{
+    int i;
+    unsigned key = 7;
+
+    for (i = 0; i < len; i++) {
+        buf[i] ^= (uint8_t)key;
+        key = ~((key + 7) ^ 0x4du) & 0xffu;
+    }
+}
+
+int disc_rbi_decode(const uint8_t *udp, int len, uint32_t *ip, uint8_t mac[6],
+                    int *is_pairing, uint64_t *appid)
+{
+    uint8_t p[24];
+
+    if (!udp || !len || len < 24 || !ip || !mac || !is_pairing || !appid)
+        return 0;
+    memcpy(p, udp, 24);
+    disc_xor_stream(p, 24);
+    /* magic_1/magic_2 — the app checks the decimal literals 90/91, i.e. the
+     * same two bytes (DJIConnectionController.cs DJIRobotBroadcastMessage). */
+    if (p[0] != 0x5a || p[1] != 0x5b)
+        return 0;
+    /* offset 2 is a packed uint32 bitfield: bit0 isPairing, bit1 isConnected */
+    *is_pairing = p[2] & 1;
+    *ip = ((uint32_t)p[6] << 24) | ((uint32_t)p[7] << 16) |
+          ((uint32_t)p[8] << 8) | (uint32_t)p[9];
+    memcpy(mac, p + 10, 6);
+    *appid = 0;
+    {
+        int i;
+        for (i = 7; i >= 0; i--)
+            *appid = (*appid << 8) | p[16 + i];
+    }
+    return 1;
+}
+
+int disc_build_pair_reply(uint64_t appid, uint8_t buf[17])
+{
+    int i;
+
+    memset(buf, 0, 17);
+    for (i = 0; i < 8; i++)
+        buf[i] = (uint8_t)(appid >> (8 * i)); /* little-endian, as BitConverter */
+    return 17;
+}
+
 /* ------------------------------------------------------------- soc ------ */
 #ifdef __3DS__
 
 /* How long each stage gets.  The SN advertisement is ~2 Hz, so 2.5 s covers
- * a missed beat and a slow association; the sweep waits one round of replies. */
+ * a missed beat and a slow association; the sweep waits one round of replies.
+ * The RBI rides the same 2 Hz timer (NOTES/21 §21.2), so it gets the same
+ * window. */
 #define SN_LISTEN_MS  2500
+#define RBI_LISTEN_MS 2500
 #define SWEEP_WAIT_MS 1200
 #define PROBE_WAIT_MS 700
 
@@ -159,6 +214,79 @@ static int listen_sn(disc_result_t *out)
             close(sock);
             return 1;
         }
+    }
+    close(sock);
+    return 0;
+}
+
+/* Stage 1b: the app's own beacon.  Same 2 Hz timer as the SN advertisement
+ * (NOTES/21 §21.2), but the payload is richer: the robot's IP comes from the
+ * decoded RBI itself, plus MAC, pairing flag and the paired app's id.  While
+ * the robot is `isPairing` it listens on 56789 for a pairing reply; if we
+ * have an appid configured (disc_set_appid) we answer the way the official
+ * app does — LE appid in a 17-byte datagram (NOTES/21 §21.1). */
+static uint64_t disc_my_appid;
+
+void disc_set_appid(uint64_t appid)
+{
+    disc_my_appid = appid;
+}
+
+static int listen_rbi(disc_result_t *out)
+{
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    int yes = 1;
+    struct sockaddr_in me;
+    u64 deadline;
+
+    if (sock < 0)
+        return 0;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    memset(&me, 0, sizeof me);
+    me.sin_family = AF_INET;
+    me.sin_addr.s_addr = htonl(INADDR_ANY);
+    me.sin_port = htons(DISC_RBI_PORT);
+    if (bind(sock, (struct sockaddr *)&me, sizeof me) < 0) {
+        close(sock);
+        return 0;
+    }
+
+    deadline = osGetTime() + RBI_LISTEN_MS;
+    while (osGetTime() < deadline) {
+        uint8_t buf[64];
+        struct sockaddr_in from;
+        socklen_t fl = sizeof from;
+        u64 left = deadline - osGetTime();
+        uint32_t ip = 0;
+        uint8_t mac[6];
+        uint64_t appid = 0;
+        int pairing = 0;
+        int n;
+
+        if (!wait_readable(sock, left))
+            break;
+        n = recvfrom(sock, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+        if (n <= 0)
+            continue;
+        if (!disc_rbi_decode(buf, n, &ip, mac, &pairing, &appid))
+            continue;
+        out->ip = ip;
+        out->by_rbi = 1;
+        out->is_pairing = (uint8_t)pairing;
+        memcpy(out->mac, mac, sizeof out->mac);
+        out->appid = appid;
+        if (pairing && disc_my_appid) {
+            uint8_t reply[17];
+            int rlen = disc_build_pair_reply(disc_my_appid, reply);
+            /* Reply where the beacon came from — that is the robot's
+             * 56789 socket (NOTES/21 §21.1: "the robot recv()s on the
+             * socket it bound to 56789"). */
+            struct sockaddr_in to = from;
+            to.sin_port = htons(DISC_PAIR_PORT);
+            sendto(sock, reply, (size_t)rlen, 0, (struct sockaddr *)&to, sizeof to);
+        }
+        close(sock);
+        return 1;
     }
     close(sock);
     return 0;
@@ -263,6 +391,9 @@ int disc_find(disc_result_t *out)
     memset(out, 0, sizeof *out);
 
     if (listen_sn(out))
+        return 1;
+
+    if (listen_rbi(out))
         return 1;
 
     {

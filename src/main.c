@@ -819,6 +819,9 @@ int main(void) {
                     link_start();
                     if (dr.sn[0])
                         snprintf(note, sizeof note, "found %s  SN %s", ip, dr.sn);
+                    else if (dr.by_rbi)
+                        snprintf(note, sizeof note, "found %s%s (RBI 45678)", ip,
+                                 dr.is_pairing ? ", pairing" : "");
                     else
                         snprintf(note, sizeof note, "found %s (answered 10607)", ip);
                 } else {

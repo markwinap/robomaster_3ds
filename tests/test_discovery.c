@@ -68,6 +68,76 @@ static void test_subnet(void)
     CHECK(disc_subnet_of(0x0A000001u) == 0x0A000000u);
 }
 
+/* Golden vector: the keystream itself is pinned against dji_robomaster_re
+ * NOTES/21 §21.1 (enc(zeros) == 07 bc 71 ca 63 d8 6d c6 7f 34 89 22 9b 10
+ * a5 1e 97 2c 81 3a f3 48 fd b6 — re-verified 2026-12-09), and the RBI here
+ * is that stream applied to a layout-exact 24-byte packet:
+ *   5a 5b | 03 00 00 00 (bitfield: isPairing=1) | c0 a8 01 32 (ip, network
+ *   order in the payload) | aa..ff (mac) | 31..38 (LE appid 0x3837363534333231). */
+static void test_rbi_decode(void)
+{
+    static const uint8_t wire[] = {
+        0x5d, 0xe7, 0x72, 0xca, 0x63, 0xd8, 0xad, 0x6e,
+        0x7e, 0x06, 0x23, 0x99, 0x57, 0xcd, 0x4b, 0xe1,
+        0xa6, 0x1e, 0xb2, 0x0e, 0xc6, 0x7e, 0xca, 0x8e,
+    };
+    static const uint8_t want_plain[24] = {
+        0x5a, 0x5b, 0x03, 0x00, 0x00, 0x00, 0xc0, 0xa8,
+        0x01, 0x32, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+    };
+    uint32_t ip;
+    uint8_t mac[6];
+    uint64_t appid;
+    int pairing;
+
+    memset(mac, 0, sizeof mac);
+    CHECK(disc_rbi_decode(wire, (int)sizeof wire, &ip, mac, &pairing, &appid));
+    /* payload ip bytes c0 a8 01 32 -> host order 0xC0A80132 (prints
+     * 192.168.1.50 with the >>24-first convention used everywhere else) */
+    CHECK(ip == 0xC0A80132u);
+    CHECK(pairing == 1); /* bit0 of the packed bitfield at offset 2 */
+    CHECK(mac[0] == 0xaa && mac[5] == 0xff);
+    CHECK(appid == 0x3837363534333231ull); /* bytes 31..38 little-endian */
+
+    /* self-inverse: re-running the stream over the plaintext must reproduce
+     * the wire bytes exactly. */
+    {
+        int i;
+        unsigned key = 7;
+        uint8_t enc[24];
+        for (i = 0; i < 24; i++) {
+            enc[i] = want_plain[i] ^ (uint8_t)key;
+            key = ~((key + 7) ^ 0x4du) & 0xffu;
+        }
+        CHECK(memcmp(enc, wire, sizeof wire) == 0);
+    }
+
+    /* negatives */
+    {
+        uint8_t bad[24];
+        memcpy(bad, wire, sizeof bad);
+        bad[0] ^= 0x01; /* break the magic after decode */
+        CHECK(!disc_rbi_decode(bad, sizeof bad, &ip, mac, &pairing, &appid));
+        CHECK(!disc_rbi_decode(wire, 23, &ip, mac, &pairing, &appid));
+        CHECK(!disc_rbi_decode(NULL, 24, &ip, mac, &pairing, &appid));
+    }
+}
+
+static void test_pair_reply(void)
+{
+    uint8_t buf[17];
+    int n = disc_build_pair_reply(0x0102030405060708ull, buf);
+
+    CHECK(n == 17);
+    CHECK(buf[0] == 0x08 && buf[7] == 0x01); /* LE appid */
+    {
+        int i;
+        for (i = 8; i < 17; i++)
+            CHECK(buf[i] == 0);
+    }
+}
+
 /* ------------------------------------------------- keymap integration --- */
 
 /* "find" must exist as a mappable action with a default button, or the
@@ -95,6 +165,8 @@ int main(void)
     test_sn_shape();
     test_parse_sn();
     test_subnet();
+    test_rbi_decode();
+    test_pair_reply();
     test_find_binding();
     printf("test_discovery: %d failure(s)\n", fails);
     return fails ? 1 : 0;
