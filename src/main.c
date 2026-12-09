@@ -44,18 +44,27 @@
 #include "swlink.h"
 #include "swv2.h"
 #include "input.h"
+#include "discovery.h"
 #include "duml/addressing.h"
 #include "duml/commands.h"
 
-/* Robot address presets. The "ip_next" action cycles them. Edit STA_IP/LAN_IP
- * for your network. */
-#define AP_IP   "192.168.2.1"   /* robot's own access point */
-#define STA_IP  "192.168.1.172" /* robot joined to your LAN (STA mode) */
+/* Robot address presets. The "ip_next" action cycles them. In STA mode the
+ * robot's address is a DHCP lease that moves, so "find" (the find action) is
+ * the reliable way in: it listens for the robot's SN advertisement on 40927
+ * and falls back to a manage-request sweep of the /24 (src/discovery.c).
+ * When neither works — a router that isolates clients, a lease the sweep
+ * cannot see — the "IP" corner button (or the ip_set action) opens a touch
+ * keypad to type the address at runtime; the last accepted one is saved to
+ * sdmc:/3ds/robomaster_3ds/robot_ip.txt and loaded on the next start. */
+#define AP_IP   "192.168.2.1"   /* robot's own access point (VERIFIED, NOTES/14 §1.12) */
+#define STA_IP  "192.168.1.172" /* robot joined to your LAN (STA mode; a lease, not a promise) */
 #define LAN_IP  "192.168.1.100" /* host running duml_bus_bridge.py on your LAN */
 
 static const char *IP_PRESET[] = { AP_IP, STA_IP, LAN_IP };
 static const char *IP_LABEL[] = { "AP", "STA", "bridge-host" };
 #define N_IP ((int)(sizeof IP_PRESET / sizeof IP_PRESET[0]))
+
+#define ROBOT_IP_PATH "sdmc:/3ds/robomaster_3ds/robot_ip.txt"
 
 #define DEADZONE 30
 #define DRIVE_MAX 1.5f   /* m/s at full stick (SDK spec allows 3.5) */
@@ -78,6 +87,10 @@ static keymap_t kmap;
 static int setup_open;          /* the on-console mapping screen */
 static int capture_act = -1;    /* row waiting for a button press */
 static int capture_slot;
+static int ip_open;             /* the manual IP entry screen */
+static char ipbuf[IP_MAXLEN];   /* IP being typed */
+static int ipbuf_len;
+static int ip_is_manual;        /* target came from the keypad, not a preset */
 static int has_cstick;          /* nub present and readable */
 static int irrst_up;            /* irrst is initialised, so it must be exited */
 static aim_pad_t aim_pad;
@@ -206,6 +219,93 @@ static void keymap_save(void) {
         snprintf(note, sizeof note, "map: short write (%d/%d)", (int)w, n);
     else
         snprintf(note, sizeof note, "map: saved to SD");
+}
+
+/* ------------------------------------------------------- manual robot IP -- */
+
+/* defined further down: the IP screen must be able to restart a live link */
+static void link_stop_all(void);
+static void link_start(void);
+
+/* The address typed on the keypad screen.  Saved as plain text so a stale
+ * lease can be fixed from a PC without reflashing, and loaded at start so the
+ * robot does not have to be re-typed every boot. */
+static void robot_ip_load(void)
+{
+    char buf[32];
+    uint32_t ip;
+    FILE *f = fopen(ROBOT_IP_PATH, "rb");
+
+    if (!f)
+        return;
+    {
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+    }
+    /* strip a trailing newline from hand-edited files */
+    {
+        size_t n = strlen(buf);
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+                         buf[n - 1] == ' '))
+            buf[--n] = '\0';
+    }
+    if (ip_parse(buf, &ip)) {
+        snprintf(sess.robot_ip, sizeof(sess.robot_ip), "%s", buf);
+        snprintf(swl.robot_ip, sizeof(swl.robot_ip), "%s", buf);
+        ip_is_manual = 1;
+        snprintf(note, sizeof(note), "manual IP %s loaded", buf);
+    }
+}
+
+static void robot_ip_save(void)
+{
+    map_dir();
+    {
+        FILE *f = fopen(ROBOT_IP_PATH, "wb");
+        if (!f) {
+            snprintf(note, sizeof note, "IP set (not saved - SD?)");
+            return;
+        }
+        fputs(ipbuf, f);
+        fclose(f);
+    }
+}
+
+/* Apply the typed address to both links and restart a live one on it. */
+static void robot_ip_apply(void)
+{
+    uint32_t ip;
+    int was = (use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE);
+
+    if (!ip_parse(ipbuf, &ip)) {
+        snprintf(note, sizeof note, "bad IP: %s", ipbuf);
+        return;
+    }
+    link_stop_all();
+    snprintf(sess.robot_ip, sizeof(sess.robot_ip), "%s", ipbuf);
+    snprintf(swl.robot_ip, sizeof(swl.robot_ip), "%s", ipbuf);
+    ip_is_manual = 1;
+    robot_ip_save();
+    if (was)
+        link_start();
+    snprintf(note, sizeof note, "target manual %s", ipbuf);
+}
+
+static void ip_entry_open(void)
+{
+    ipbuf_reset(ipbuf, &ipbuf_len);
+    /* prefill with the current target so a one-digit fix is enough */
+    {
+        const char *cur = use_stock ? swl.robot_ip : sess.robot_ip;
+        size_t n = strlen(cur);
+        if (n > IP_MAXLEN - 1)
+            n = IP_MAXLEN - 1;
+        memcpy(ipbuf, cur, n);
+        ipbuf[n] = '\0';
+        ipbuf_len = (int)n;
+    }
+    ip_open = 1;
 }
 
 /* ------------------------------------------------------------- HUD ------ */
@@ -389,8 +489,9 @@ static void render_bottom(u32 held, int aiming, float yaw, float pitch) {
     int connected = use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE;
     float r = (float)aim_pad.saturate;
 
-    draw_text(4, 2, 0.42f, hot, "S1 station [%s]",
-              use_stock ? "STOCK 10607" : "BRIDGE 20020");
+    draw_text(4, 2, 0.42f, hot, "S1 station [%s%s]",
+              use_stock ? "STOCK 10607" : "BRIDGE 20020",
+              ip_is_manual ? " + manual ip" : "");
 
     /* The only way into the mapping screen without a keyboard, and it sits
      * outside the pad circle so it cannot be hit by accident while aiming. */
@@ -398,13 +499,20 @@ static void render_bottom(u32 held, int aiming, float yaw, float pitch) {
                       SETUP_BTN_Y1 - 2, C2D_Color32(38, 44, 62, 255));
     draw_text(SETUP_BTN_X0 + 6, 8, 0.40f, hot, "MAP");
 
+    /* Manual robot IP: the STA lease moves, so the address has to be typeable
+     * at runtime (and it is saved to the SD card). */
+    C2D_DrawRectSolid(IPBTN_X0, 2, 0.0f, IPBTN_X1 - IPBTN_X0 + 1,
+                      IPBTN_Y1 - 2, C2D_Color32(38, 44, 62, 255));
+    draw_text(IPBTN_X0 + 10, 8, 0.40f, hot, "IP");
+
     draw_text(4, 17, 0.40f, aiming ? good : dim, "aim: %s   yaw %+5.2f pitch %+5.2f",
               aiming ? "TOUCH" : (has_cstick ? "nub" : "buttons"),
               (double)yaw, (double)pitch);
-    draw_text(4, 30, 0.40f, dim, "slow %s  estop %s  fire %s",
+    draw_text(4, 30, 0.40f, dim, "slow %s  estop %s  fire %s  find %s",
               key_btn_name(keymap_get(&kmap, ACT_SLOW, 0)),
               key_btn_name(keymap_get(&kmap, ACT_ESTOP, 0)),
-              key_btn_name(keymap_get(&kmap, ACT_FIRE, 0)));
+              key_btn_name(keymap_get(&kmap, ACT_FIRE, 0)),
+              key_btn_name(keymap_get(&kmap, ACT_FIND, 0)));
 
     /* rings and crosshair first, then the pointer on top */
     C2D_DrawCircle(aim_pad.cx, aim_pad.cy, 0.0f, r, ring, ring, ring, ring);
@@ -464,8 +572,48 @@ static void render_setup(void) {
                           C2D_Color32(38, 44, 62, 255));
         draw_text(i * 80 + 10, foot + 2, 0.40f, hot, "%s", keys[i]);
     }
-    draw_text(4, foot + 16, 0.38f, dim, "C stick %s   %s",
+    draw_text(4, foot + 15, 0.38f, dim, "C stick %s   %s",
               has_cstick ? "on" : "OFF (D-pad aims)", note);
+}
+
+/* The manual IP entry screen: buffer readout on top, 3x4 digit grid, OK /
+ * CANCEL at the right.  Touch-only — it replaces the aim pad while open. */
+static void render_ip_entry(void) {
+    u32 white = C2D_Color32(230, 230, 230, 255);
+    u32 dim = C2D_Color32(140, 140, 140, 255);
+    u32 hot = C2D_Color32(120, 200, 255, 255);
+    u32 key = C2D_Color32(38, 44, 62, 255);
+    static const char grid[4][3] = {
+        { '1', '2', '3' },
+        { '4', '5', '6' },
+        { '7', '8', '9' },
+        { '.', '0', 'B' },
+    };
+    int r, c;
+
+    draw_text(4, 2, 0.42f, hot, "Robot IP  (STA: type the address your router gave it)");
+    /* buffer readout */
+    C2D_DrawRectSolid(4, 16, 0.0f, 312, 16, C2D_Color32(20, 24, 34, 255));
+    draw_text(8, 17, 0.45f, white, "%s%s", ipbuf, ipbuf_len < IP_MAXLEN - 1 ? "_" : "");
+
+    for (r = 0; r < 4; r++) {
+        for (c = 0; c < 3; c++) {
+            int x = IPGRID_X0 + c * IPKEY_W;
+            int y = IPGRID_Y0 + r * IPKEY_H;
+            C2D_DrawRectSolid(x + 1, y + 1, 0.0f, IPKEY_W - 3, IPKEY_H - 3, key);
+            draw_text(x + 18, y + 8, 0.5f, white, "%c", grid[r][c]);
+        }
+    }
+    C2D_DrawRectSolid(181, IPGRID_Y0 + 1, 0.0f, 138, IPKEY_H - 3,
+                      C2D_Color32(28, 62, 38, 255));
+    draw_text(228, IPGRID_Y0 + 8, 0.5f, white, "OK");
+    C2D_DrawRectSolid(181, IPGRID_Y0 + IPKEY_H + 7, 0.0f, 138, IPKEY_H - 3, key);
+    draw_text(214, IPGRID_Y0 + IPKEY_H + 14, 0.5f, white, "CANCEL");
+
+    draw_text(4, 178, 0.40f, dim,
+              "saved to SD as robot_ip.txt; find action re-discovers");
+    draw_text(4, 191, 0.40f, dim, "AP mode is always 192.168.2.1 (AP preset)");
+    draw_text(4, 216, 0.40f, dim, "%s", note);
 }
 
 /* one transport is live at a time; switching closes the other cleanly */
@@ -548,6 +696,9 @@ int main(void) {
 
     session_init(&sess, IP_PRESET[ip_index]);
     swlink_init(&swl, IP_PRESET[ip_index]);
+    /* A manually typed address from a previous run beats the compiled
+     * presets: the router's lease is what changed last time. */
+    robot_ip_load();
 
     u32 fire_cooldown = 0;
     u64 recenter_at = 0;
@@ -569,7 +720,25 @@ int main(void) {
 
         /* ---- the mapping screen takes the input while it is open ---- */
         int consumed = 0;
-        if (setup_open) {
+        if (ip_open) {
+            /* The keypad screen is modal: taps edit the buffer, buttons do
+             * nothing until OK or CANCEL closes it. */
+            if (tap) {
+                int k = ipkey_at(tp.px, tp.py);
+                if (k == 'o') {
+                    robot_ip_apply();
+                    ip_open = 0;
+                } else if (k == 'c') {
+                    ip_open = 0;
+                    snprintf(note, sizeof note, "IP entry cancelled");
+                } else if (k == 8) {
+                    ipbuf_back(ipbuf, &ipbuf_len);
+                } else if (k) {
+                    ipbuf_push(ipbuf, &ipbuf_len, (char)k);
+                }
+                consumed = 1;
+            }
+        } else if (setup_open) {
             if (tap) {
                 setup_key_t k = setup_key_at(tp.px, tp.py);
                 int row = setup_row_at(tp.py);
@@ -618,6 +787,8 @@ int main(void) {
         } else if (tap && setup_open_at(tp.px, tp.py)) {
             setup_open = 1;
             capture_act = -1;
+        } else if (tap && ip_open_at(tp.px, tp.py)) {
+            ip_entry_open();
         }
 
         /* ---- session actions ---- */
@@ -628,12 +799,43 @@ int main(void) {
                 else
                     link_stop_all();
             }
+            if (act_pressed(pressed, ACT_FIND)) {
+                /* Blocking on purpose: ~1 s when the SN advertisement finds
+                 * it, ~4 s worst case.  The link is stopped first so the
+                 * sweep's manage probes do not fight the live session, and
+                 * the found address replaces the preset in both links. */
+                disc_result_t dr;
+                int was = (use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE);
+
+                link_stop_all();
+                if (disc_find(&dr)) {
+                    char ip[16];
+                    snprintf(ip, sizeof ip, "%u.%u.%u.%u",
+                             (unsigned)((dr.ip >> 24) & 0xff), (unsigned)((dr.ip >> 16) & 0xff),
+                             (unsigned)((dr.ip >> 8) & 0xff), (unsigned)(dr.ip & 0xff));
+                    snprintf(sess.robot_ip, sizeof(sess.robot_ip), "%s", ip);
+                    snprintf(swl.robot_ip, sizeof(swl.robot_ip), "%s", ip);
+                    ip_is_manual = 0;
+                    link_start();
+                    if (dr.sn[0])
+                        snprintf(note, sizeof note, "found %s  SN %s", ip, dr.sn);
+                    else
+                        snprintf(note, sizeof note, "found %s (answered 10607)", ip);
+                } else {
+                    if (was) link_start();
+                    snprintf(note, sizeof note, "no robot found - check WiFi");
+                }
+            }
+            if (act_pressed(pressed, ACT_IP_SET)) {
+                ip_entry_open();
+            }
             if (act_pressed(pressed, ACT_IP_NEXT)) {
                 ip_index = (ip_index + 1) % N_IP;
                 int was = (use_stock ? swl.state != SW_IDLE : sess.state != ST_IDLE);
                 link_stop_all();
                 snprintf(sess.robot_ip, sizeof(sess.robot_ip), "%s", IP_PRESET[ip_index]);
                 snprintf(swl.robot_ip, sizeof(swl.robot_ip), "%s", IP_PRESET[ip_index]);
+                ip_is_manual = 0;
                 if (was) link_start();
                 snprintf(note, sizeof note, "target %s %s", IP_LABEL[ip_index],
                          IP_PRESET[ip_index]);
@@ -671,7 +873,7 @@ int main(void) {
         pitch = clamp1(pitch);
 
         float t_yaw = 0, t_pitch = 0;
-        int aiming = !setup_open &&
+        int aiming = !setup_open && !ip_open &&
                      aim_from_touch(tp.px, tp.py, &aim_pad, &t_yaw, &t_pitch);
         if (aiming) {
             yaw = t_yaw;
@@ -679,8 +881,8 @@ int main(void) {
         }
 
         float speed = act_held(held, ACT_SLOW) ? 0.4f : 1.0f;
-        if (act_held(held, ACT_ESTOP) || setup_open)
-            fwd = strafe = yaw = pitch = 0; /* opening the map stops the robot */
+        if (act_held(held, ACT_ESTOP) || setup_open || ip_open)
+            fwd = strafe = yaw = pitch = 0; /* opening a screen stops the robot */
 
         if (use_stock) {
             int16_t off[STICK_CHANNELS] = { 0 };
@@ -690,7 +892,8 @@ int main(void) {
             off[6] = (int16_t)(yaw * STICK_TRAVEL * speed);    /* + = clockwise */
             /* Bit 85 is a level, not an edge: hold it and the launcher keeps
              * feeding (NOTES/14 §1.9). */
-            swlink_stick_fire(&swl, off, setup_open ? 0 : act_held(held, ACT_FIRE));
+            swlink_stick_fire(&swl, off,
+                              (setup_open || ip_open) ? 0 : act_held(held, ACT_FIRE));
         } else if (session_is_active(&sess)) {
             session_keepalive(&sess, fwd * DRIVE_MAX * speed,
                               strafe * DRIVE_MAX * speed,
@@ -744,7 +947,9 @@ int main(void) {
         C2D_SceneBegin(scr_top);
         render_log(use_stock ? render_top_stock() : render_top());
         C2D_SceneBegin(scr_bottom);
-        if (setup_open)
+        if (ip_open)
+            render_ip_entry();
+        else if (setup_open)
             render_setup();
         else
             render_bottom(held, aiming, yaw, pitch);

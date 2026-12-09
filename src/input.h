@@ -25,6 +25,8 @@
 #ifndef RM3DS_INPUT_H
 #define RM3DS_INPUT_H
 
+#include <stdint.h>
+
 typedef enum {
     BTN_NONE = 0,
     BTN_A, BTN_B, BTN_X, BTN_Y,
@@ -45,7 +47,9 @@ typedef enum {
     ACT_ESTOP,       /* hold: every channel centred */
     ACT_SLOW,        /* hold: speed scaled down */
     ACT_CONNECT,     /* connect / disconnect the live link */
+    ACT_FIND,        /* discover the robot's address (SN listen + 10607 sweep) */
     ACT_IP_NEXT,     /* cycle the robot address preset */
+    ACT_IP_SET,      /* open the manual IP entry screen (touch keypad) */
     ACT_LINK,        /* toggle stock (10607) <-> bus bridge */
     ACT_SETUP,       /* open the on-console mapping screen */
     N_ACT
@@ -53,7 +57,7 @@ typedef enum {
 
 /* One primary and one secondary button per action.  The secondary exists so a
  * binding can be added without taking a button away from something else — the
- * 3DS has 14 mappable buttons and 11 actions. */
+ * 3DS has 14 mappable buttons and 13 actions. */
 typedef struct {
     btn_t b[2];
 } keybind_t;
@@ -128,7 +132,10 @@ int aim_from_touch(int tx, int ty, const aim_pad_t *pad, float *yaw, float *pitc
 
 /* ---- the on-console mapping screen (hit testing only; drawing is main.c) ---- */
 #define SETUP_ROW_Y0 46
-#define SETUP_ROW_H  15
+/* 13 actions x 13 px must leave the footer (buttons + status line) on the
+ * 240 px screen: 46 + 13*13 = 215, footer runs to ~229, status at ~230.
+ * The row text is ~10 px at 0.40 scale, so 13 px of pitch still reads. */
+#define SETUP_ROW_H  13
 typedef enum { SK_NONE = 0, SK_SAVE, SK_RESET, SK_CSTICK, SK_EXIT } setup_key_t;
 
 /* Row index for a touch, or -1 if the touch is not on a row. */
@@ -145,5 +152,44 @@ int setup_slot_at(int tx);
 #define SETUP_BTN_X0 244
 #define SETUP_BTN_Y1 30
 int setup_open_at(int tx, int ty);
+
+/* ---- the manual IP entry screen (hit testing only; drawing is main.c) ----
+ *
+ * In STA mode the robot's address is a DHCP lease the router moves, and the
+ * presets compiled into main.c go stale.  This screen types an address with
+ * the touchscreen instead: a 3x4 digit grid plus OK / CANCEL, with the buffer
+ * shown above.  The accepted address is persisted to the SD card so a lease
+ * only has to be re-typed when it actually changes. */
+
+/* The "IP" button on the driving screen, left of MAP, outside the aim pad. */
+#define IPBTN_X0 196
+#define IPBTN_X1 243
+#define IPBTN_Y1 30
+int ip_open_at(int tx, int ty);
+
+#define IP_MAXLEN 16 /* a dotted quad is at most 15 chars + NUL */
+
+/* Keypad geometry (bottom screen, 320x240): a 3x4 digit grid, keys 50x34 at
+ * x 10/60/110, y 34/68/102/136; OK and CANCEL sit at x 180..318 to the
+ * right.  main.c draws against the same constants. */
+#define IPGRID_X0 10
+#define IPGRID_Y0 34
+#define IPKEY_W   50
+#define IPKEY_H   34
+
+/* Keypad key under a touch: '0'-'9', '.', 8 = backspace,
+ * 'o' = OK, 'c' = cancel, 0 = no key here. */
+int ipkey_at(int tx, int ty);
+
+/* Buffer editing.  push refuses a second '.', anything non-digit, and the
+ * 15-char cap; backspace removes the last char. */
+void ipbuf_reset(char *buf, int *len);
+int ipbuf_push(char *buf, int *len, char c);
+void ipbuf_back(char *buf, int *len);
+
+/* Strict dotted-quad validation: exactly 4 octets of 1..3 digits, each
+ * 0..255.  *ip is host order with the first octet in the high byte, the same
+ * convention as disc_result_t.ip.  Returns 1 when valid. */
+int ip_parse(const char *s, uint32_t *ip);
 
 #endif /* RM3DS_INPUT_H */

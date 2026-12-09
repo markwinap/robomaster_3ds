@@ -18,7 +18,7 @@ static const char *const act_names[N_ACT] = {
     "yaw_left", "yaw_right",
     "pitch_up", "pitch_down",
     "fire", "estop", "slow",
-    "connect", "ip_next", "link", "setup",
+    "connect", "find", "ip_next", "ip_set", "link", "setup",
 };
 
 const char *key_btn_name(btn_t b)
@@ -88,7 +88,11 @@ void keymap_default(keymap_t *m, int has_cstick)
     m->bind[ACT_ESTOP].b[0] = BTN_A;
     m->bind[ACT_SLOW].b[0] = BTN_L;
     m->bind[ACT_CONNECT].b[0] = BTN_START;
+    m->bind[ACT_FIND].b[0] = BTN_ZL;
     m->bind[ACT_IP_NEXT].b[0] = BTN_SELECT;
+    /* ip_set defaults to unbound: it is reachable from the driving screen's
+     * "IP" corner button, and a player who wants a key can bind it. */
+    m->bind[ACT_IP_SET].b[0] = BTN_NONE;
     m->bind[ACT_LINK].b[0] = BTN_B;
     m->bind[ACT_SETUP].b[0] = BTN_NONE; /* touch-only: the MAP corner */
 }
@@ -334,4 +338,113 @@ int setup_slot_at(int tx)
 int setup_open_at(int tx, int ty)
 {
     return tx >= SETUP_BTN_X0 && ty <= SETUP_BTN_Y1;
+}
+
+/* ------------------------------------------------- manual IP screen hit --- */
+
+/* Keypad geometry (bottom screen, 320x240):
+ *
+ *   y 0..30    buffer readout ("IP  192.168.1.23_")
+ *   y 34..170  3x4 digit grid, keys 50x34 at x 10/60/110:
+ *                  1 2 3        4 5 6        7 8 9        . 0 Bk
+ *   x 180..320 OK (y 34..70) and CANCEL (y 76..112)
+ *
+ * The grid stays left of the aim pad's x-range overlap check: the screen is
+ * only shown while ip_open, so nothing else is live underneath it. */
+
+int ipkey_at(int tx, int ty)
+{
+    if (tx >= 180 && tx < 320) {
+        if (ty >= IPGRID_Y0 && ty < IPGRID_Y0 + IPKEY_H * 1)
+            return 'o';
+        if (ty >= IPGRID_Y0 + IPKEY_H + 6 && ty < IPGRID_Y0 + IPKEY_H * 2 + 6)
+            return 'c';
+        return 0;
+    }
+    if (tx < IPGRID_X0 || tx >= IPGRID_X0 + 3 * IPKEY_W ||
+        ty < IPGRID_Y0 || ty >= IPGRID_Y0 + 4 * IPKEY_H)
+        return 0;
+    {
+        int col = (tx - IPGRID_X0) / IPKEY_W; /* 0..2 */
+        int row = (ty - IPGRID_Y0) / IPKEY_H; /* 0..3 */
+        if (row < 3)
+            return (char)('1' + row * 3 + col);
+        if (col == 0)
+            return '.';
+        if (col == 1)
+            return '0';
+        return 8; /* backspace */
+    }
+}
+
+int ip_open_at(int tx, int ty)
+{
+    return tx >= IPBTN_X0 && tx <= IPBTN_X1 && ty <= IPBTN_Y1;
+}
+
+void ipbuf_reset(char *buf, int *len)
+{
+    if (!buf || !len)
+        return;
+    buf[0] = '\0';
+    *len = 0;
+}
+
+int ipbuf_push(char *buf, int *len, char c)
+{
+    if (!buf || !len)
+        return 0;
+    if (*len >= IP_MAXLEN - 1)
+        return 0;
+    if (c == '.') {
+        /* one dot per octet: refuse a leading or doubled one */
+        if (*len == 0 || buf[*len - 1] == '.')
+            return 0;
+    } else if (c < '0' || c > '9') {
+        return 0;
+    }
+    buf[(*len)++] = c;
+    buf[*len] = '\0';
+    return 1;
+}
+
+void ipbuf_back(char *buf, int *len)
+{
+    if (!buf || !len || *len <= 0)
+        return;
+    buf[--(*len)] = '\0';
+}
+
+int ip_parse(const char *s, uint32_t *ip)
+{
+    uint32_t out = 0;
+    uint32_t v = 0;
+    int octets = 0;
+    int digits = 0;
+    const char *p;
+
+    if (!s || !ip)
+        return 0;
+    for (p = s;; p++) {
+        if (*p >= '0' && *p <= '9') {
+            if (++digits > 3)
+                return 0;
+            v = v * 10 + (uint32_t)(*p - '0');
+            continue;
+        }
+        if (*p != '.' && *p != '\0')
+            return 0;
+        if (digits < 1 || v > 255)
+            return 0;
+        out |= v << (8 * (3 - octets)); /* first octet in the high byte */
+        octets++;
+        digits = 0;
+        v = 0;
+        if (*p == '\0')
+            break;
+    }
+    if (octets != 4)
+        return 0;
+    *ip = out;
+    return 1;
 }

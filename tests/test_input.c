@@ -275,6 +275,109 @@ static void test_setup_hits(void)
             CHECK(aim_from_touch(tx, ty, &pad, &(float){0}, &(float){0}) == 0);
 }
 
+/* ------------------------------------------------ manual IP screen hit --- */
+
+static void test_ip_hits(void)
+{
+    /* The IP button: top band, left of MAP, outside the aim pad's circle. */
+    CHECK(ip_open_at(IPBTN_X0, 0) == 1);
+    CHECK(ip_open_at(IPBTN_X1, IPBTN_Y1) == 1);
+    CHECK(ip_open_at(IPBTN_X0 - 1, 10) == 0);
+    CHECK(ip_open_at(IPBTN_X1 + 1, 10) == 0);
+    CHECK(ip_open_at(IPBTN_X0, IPBTN_Y1 + 1) == 0);
+    aim_pad_t pad;
+    aim_pad_default(&pad);
+    for (int ty = 0; ty <= IPBTN_Y1; ty++)
+        for (int tx = IPBTN_X0; tx <= IPBTN_X1; tx++)
+            CHECK(aim_from_touch(tx, ty, &pad, &(float){0}, &(float){0}) == 0);
+
+    /* digit grid: rows of 123/456/789, bottom row . 0 Bk */
+    CHECK(ipkey_at(IPGRID_X0, IPGRID_Y0) == '1');
+    CHECK(ipkey_at(IPGRID_X0 + IPKEY_W, IPGRID_Y0) == '2');
+    CHECK(ipkey_at(IPGRID_X0 + 2 * IPKEY_W, IPGRID_Y0) == '3');
+    CHECK(ipkey_at(IPGRID_X0, IPGRID_Y0 + IPKEY_H) == '4');
+    CHECK(ipkey_at(IPGRID_X0 + 2 * IPKEY_W, IPGRID_Y0 + 2 * IPKEY_H) == '9');
+    CHECK(ipkey_at(IPGRID_X0, IPGRID_Y0 + 3 * IPKEY_H) == '.');
+    CHECK(ipkey_at(IPGRID_X0 + IPKEY_W, IPGRID_Y0 + 3 * IPKEY_H) == '0');
+    CHECK(ipkey_at(IPGRID_X0 + 2 * IPKEY_W, IPGRID_Y0 + 3 * IPKEY_H) == 8);
+
+    /* OK and CANCEL on the right of the grid */
+    CHECK(ipkey_at(180, IPGRID_Y0) == 'o');
+    CHECK(ipkey_at(319, IPGRID_Y0 + IPKEY_H - 1) == 'o');
+    CHECK(ipkey_at(180, IPGRID_Y0 + IPKEY_H + 6) == 'c');
+    CHECK(ipkey_at(319, IPGRID_Y0 + IPKEY_H * 2 + 5) == 'c');
+
+    /* dead zones between and around the keys */
+    CHECK(ipkey_at(0, 0) == 0);
+    CHECK(ipkey_at(170, IPGRID_Y0) == 0);              /* gap before OK */
+    CHECK(ipkey_at(IPGRID_X0, IPGRID_Y0 + 4 * IPKEY_H) == 0);
+    CHECK(ipkey_at(IPGRID_X0 + 3 * IPKEY_W, IPGRID_Y0) == 0);
+    CHECK(ipkey_at(200, 200) == 0);                    /* below CANCEL */
+}
+
+static void test_ip_buffer(void)
+{
+    char buf[IP_MAXLEN];
+    int len;
+
+    ipbuf_reset(buf, &len);
+    CHECK(len == 0 && buf[0] == '\0');
+
+    const char *ip = "192.168.1.23";
+    for (const char *p = ip; *p; p++)
+        CHECK(ipbuf_push(buf, &len, *p) == 1);
+    CHECK(strcmp(buf, ip) == 0);
+    CHECK(len == (int)strlen(ip));
+
+    /* refuses letters, a leading dot, a doubled dot, and the 15-char cap */
+    CHECK(ipbuf_push(buf, &len, 'x') == 0);
+    CHECK(ipbuf_push(buf, &len, '.') == 1); /* trailing dot: valid prefix */
+    CHECK(ipbuf_push(buf, &len, '.') == 0);
+    ipbuf_reset(buf, &len);
+    CHECK(ipbuf_push(buf, &len, '.') == 0); /* leading dot refused */
+    CHECK(len == 0);
+    ipbuf_reset(buf, &len);
+    while (len < IP_MAXLEN - 1)
+        CHECK(ipbuf_push(buf, &len, '1') == 1);
+    CHECK(len == IP_MAXLEN - 1);
+    CHECK(ipbuf_push(buf, &len, '2') == 0);
+
+    /* backspace */
+    ipbuf_reset(buf, &len);
+    ipbuf_push(buf, &len, '7');
+    ipbuf_push(buf, &len, '7');
+    ipbuf_back(buf, &len);
+    CHECK(strcmp(buf, "7") == 0 && len == 1);
+    ipbuf_back(buf, &len);
+    CHECK(len == 0 && buf[0] == '\0');
+    ipbuf_back(buf, &len); /* empty: no-op, not underflow */
+    CHECK(len == 0);
+}
+
+static void test_ip_parse(void)
+{
+    uint32_t v = 0xdeadbeef;
+
+    CHECK(ip_parse("192.168.1.23", &v) == 1);
+    CHECK(v == 0xC0A80117u);
+    CHECK(ip_parse("192.168.2.1", &v) == 1 && v == 0xC0A80201u);
+    CHECK(ip_parse("0.0.0.0", &v) == 1 && v == 0);
+    CHECK(ip_parse("255.255.255.255", &v) == 1 && v == 0xFFFFFFFFu);
+    CHECK(ip_parse("192.168.01.2", &v) == 1); /* leading zero tolerated */
+
+    /* everything else is refused */
+    CHECK(ip_parse("192.168.1.256", &v) == 0);
+    CHECK(ip_parse("192.168.1", &v) == 0);
+    CHECK(ip_parse("192.168.1.2.3", &v) == 0);
+    CHECK(ip_parse("192.168.1.", &v) == 0);
+    CHECK(ip_parse(".192.168.1.2", &v) == 0);
+    CHECK(ip_parse("1234.1.1.1", &v) == 0);
+    CHECK(ip_parse("192.168.1.-2", &v) == 0);
+    CHECK(ip_parse("", &v) == 0);
+    CHECK(ip_parse(NULL, &v) == 0);
+    CHECK(ip_parse("192.168.1.2", NULL) == 0);
+}
+
 int main(void)
 {
     test_defaults();
@@ -282,6 +385,9 @@ int main(void)
     test_save_file();
     test_touch_aim();
     test_setup_hits();
+    test_ip_hits();
+    test_ip_buffer();
+    test_ip_parse();
 
     if (fails) {
         printf("%d check(s) FAILED\n", fails);

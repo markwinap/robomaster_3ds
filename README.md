@@ -98,8 +98,12 @@ makes the robot allocate session state, and ack channel slot 0 must carry the
 - Modded 3DS (Luma3DS) + Homebrew Launcher (`.3dsx`) or FBI (`.cia`)
 - **Save the WiFi network in System Settings first** — homebrew cannot join
   networks itself. Either join the robot's AP (robot = `192.168.2.1`) or a LAN
-  that reaches it. `SELECT` cycles the address presets: `AP` / `STA` (robot on
-  your LAN, edit `STA_IP`) / `bridge-host` (edit `LAN_IP`).
+  that reaches it. `ZL` **finds the robot automatically** (see *Finding the
+  robot*); `SELECT` cycles the address presets `AP` / `STA` (edit `STA_IP`) /
+  `bridge-host` (edit `LAN_IP`) when you already know the address; the **IP**
+  corner button types any address by hand (see *Manual IP*).
+  Note the robot's AP allows **one client** (`max_num_sta=1`, `NOTES/14`): if
+  a phone is joined to `RMS1-…`, the 3DS cannot join until the phone lets go.
 - Only for the bridge path: the bus bridge deployed on the robot
 
 ## Controls
@@ -118,9 +122,53 @@ the console (touch `MAP`) or on a PC as a text file. Defaults:
 | L | slow mode (40%) |
 | B | switch transport: stock 10607 ↔ bridge 20020 |
 | START | connect / disconnect |
+| ZL | find the robot (SN listen on 40927, then a 10607 sweep of the /24) |
 | SELECT | cycle robot address preset |
+| touch **IP** (top-right, left of MAP) | type the robot's address by hand (see *Manual IP*) |
 | Y | stock: replay the app's full hdvt setup burst (opt-in extras) · bridge: recenter gimbal |
 | R | bridge only: fire IR |
+
+### Finding the robot
+
+In STA mode the robot's address is a DHCP lease — the `STA` preset goes stale
+the moment the router moves it. Discovery rides the robot's own beacon:
+`dji_network` broadcasts to UDP 40927 (SN string) and 45678 (a 24-byte
+`RobotBoardcastInfo`) once per cycle — that is how the official app finds the
+robot too (`dji_robomaster_re` `NOTES/21`). **The beacon only runs while
+`dji_network` itself manages the WiFi** — i.e. AP mode, or STA credentials
+that came through the app/QR pairing (the gates are `prefer.fw == 2` +
+`broadcast_session`, NOTES/21 §21.2). A hand-run `wpa_cli` join silences it;
+fix that on the robot first (NOTES/21 §21.6). This port uses the two probes
+that are VERIFIED alive whenever the beacon runs (`src/discovery.c`):
+
+1. **SN advertisement** — the robot broadcasts its serial as a plain string
+   to UDP 40927 at ~2 Hz, unprompted, on a cold boot with no app connected
+   (`NOTES/14` §1.12). Bind 40927, and the source address of that datagram
+   *is* the robot. One stage, both WiFi modes, ~1 s.
+2. **Manage sweep** — one sw_v2 manage request to 255.255.255.255 and to
+   every address in the /24 on UDP 10607; whoever answers is a robot this
+   client can session with (the `udp` mode of `find_robot.py`, and it leaves
+   the same harmless peer mark).
+
+`ZL` runs both, prints the found address (plus the SN when the advertisement
+confirmed it) in the status line, and reconnects. If the sweep finds nothing,
+the two AP addresses (`192.168.2.1`, `192.168.239.1`) get a direct probe.
+
+### Manual IP
+
+When discovery finds nothing — a router that isolates clients, a lease the
+sweep cannot see, a network the 3DS is not on at all — the **IP** corner
+button (top-right, left of MAP) opens a touch keypad: a 3x4 digit grid plus
+OK / CANCEL, prefilled with the current target so a one-digit fix is enough.
+Strict dotted-quad validation (four octets, 0–255), and OK applies the address
+to both transports, restarting a live link on it immediately.
+
+The accepted address is saved as plain text to `sdmc:/3ds/robomaster_3ds/robot_ip.txt`
+and loaded on the next start, so a lease only has to be re-typed when it
+actually changes — and it can be edited from a PC without reflashing. Preset
+cycling (`SELECT`) and `ZL` discovery clear the manual flag; the manual address
+outranks both compiled presets. AP mode needs none of this: the robot is always
+`192.168.2.1` there.
 
 ### Aiming by finger
 
@@ -202,8 +250,9 @@ handheld, the same sequence the reference client verified on a cold-booted robot
 with no app and no capture replay (`NOTES/14` §1.9, §1.12).
 
 The stock codec is pinned by golden vectors generated from that
-hardware-verified reference implementation, the mapping and aim maths by
-`tests/test_input.c`, and the 3DSX builds clean.
+hardware-verified reference implementation, the mapping, aim and IP-keypad
+maths by `tests/test_input.c`, the SN-advertisement parse and subnet maths by
+`tests/test_discovery.c`, and the 3DSX builds clean.
 
 Not yet confirmed on hardware: firing on the stock path from the 3DS (bit 85 is
 verified from the reference client, not from this app), and the aim pad's feel —
@@ -245,13 +294,19 @@ src/duml/connect_setup.h, src/duml/arm_setup.h
                 hand-edit; regenerate, and the tests pin the digest
 src/net.c       UDP over the 3DS soc service; bind port + dst port per call
                 (10608→10607 stock, 10100→20020 bridge)
-src/input.{h,c} the control layer: 11 remappable actions x 2 slots saved as a
-                plain-text file, the touch aim pad, and the mapping screen's
-                hit tests.  ctru-free, so tests/ compiles it directly
-src/main.c      session loop, transport switch, keymap load/save, citro2d HUD,
-                aim pad + mapping screen drawing
+src/discovery.c Finding the robot without a preset: SN listen on 40927, then a
+                manage sweep of the /24 on 10607, then direct AP probes.
+                ctru-free, so tests/ compiles it directly
+src/input.{h,c} the control layer: 13 remappable actions x 2 slots saved as a
+                plain-text file, the touch aim pad, the manual-IP keypad's hit
+                tests and buffer validation, and the mapping screen's hit tests.
+                ctru-free, so tests/ compiles it directly
+src/main.c      session loop, transport switch, keymap load/save, manual IP
+                load/save (robot_ip.txt), citro2d HUD,
+                aim pad + mapping screen + IP keypad drawing
 tests/          host harness; golden vectors from dji_robomaster_re/tools/,
-                plus test_input.c for the mapping and aim maths
+                plus test_input.c (mapping, aim, IP keypad), test_discovery.c
+                and test_h264sps.c
 ```
 
 ## References

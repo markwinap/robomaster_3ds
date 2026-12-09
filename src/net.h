@@ -10,7 +10,9 @@
  *       running on the robot, so it is the fallback.
  *
  * The robot is reached either through its AP (192.168.2.1) or through a LAN
- * where the bridge runs.
+ * where the bridge runs; when the address is unknown — a STA-mode DHCP lease
+ * moves — src/discovery.c finds it (SN listen on 40927, manage sweep on
+ * 10607).
  *
  * The 3DS cannot create a WiFi connection from homebrew: the user must have
  * saved the network in system settings (System Settings > Internet Settings)
