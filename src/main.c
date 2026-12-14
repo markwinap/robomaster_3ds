@@ -1,8 +1,9 @@
 /*
  * robomaster_3ds — DJI RoboMaster S1 driving station on Nintendo 3DS.
  *
- * Top screen: telemetry HUD + session log.  Bottom screen: the aim pad, drawn
- * where it is so it can be found by feel, plus status.
+ * Top screen: telemetry HUD (toggleable, default on) + session log.  Bottom
+ * screen: the aim pad, drawn where it is so it can be found by feel, plus
+ * status.
  *
  * Aiming is by finger, like the official Android app: the bottom screen has a
  * circular pad whose **centre is neutral**, and the offset from the centre is
@@ -11,8 +12,8 @@
  * machine with no working C stick — the original 2DS has none at all, and the
  * original 3DS reads its nub through an IR pad that can fail to initialise —
  * the D-pad takes yaw and pitch by default, so the robot can still be turned.
- * Touch the MAP corner to rebind on the console; the map is saved to the SD
- * card as plain text.
+ * Touch the MAP corner to rebind on the console; every change is saved to the
+ * SD card at once, as plain text, so a restart never loses a mapping.
  *
  * Two transports, and the action bound to "link" switches between them:
  *
@@ -76,6 +77,10 @@ static const char *IP_LABEL[] = { "AP", "STA", "bridge-host" };
  * silently ignored. */
 #define MAP_PATH "sdmc:/3ds/robomaster_3ds/keymap.txt"
 
+/* The few non-button preferences (currently just the telemetry HUD flag) live
+ * in their own plain-text file, same convention as the map and the IP. */
+#define SETTINGS_PATH "sdmc:/3ds/robomaster_3ds/settings.txt"
+
 static session_t sess;
 static swlink_t swl;
 static int use_stock = 1; /* 1 = UDP 10607 stock path, 0 = bus bridge */
@@ -93,6 +98,7 @@ static int ipbuf_len;
 static int ip_is_manual;        /* target came from the keypad, not a preset */
 static int has_cstick;          /* nub present and readable */
 static int irrst_up;            /* irrst is initialised, so it must be exited */
+static int telemetry_shown = 1; /* top-screen readouts, persisted in settings.txt */
 static aim_pad_t aim_pad;
 static char note[96];           /* one-line feedback: map saved, load errors */
 
@@ -221,6 +227,72 @@ static void keymap_save(void) {
         snprintf(note, sizeof note, "map: saved to SD");
 }
 
+/* ---------------------------------------------------------- settings ---- */
+
+/* The non-button preferences.  Plain text, one `key = value` per line, so a
+ * preference can be set from a PC exactly like the map and the IP file:
+ *
+ *   telemetry = on|off
+ *
+ * A missing file or an unknown value keeps the compiled default (shown); only
+ * a parseable line overrides it, so a typo cannot hide the HUD by accident. */
+
+static void settings_load(void)
+{
+    char buf[512];
+    FILE *f = fopen(SETTINGS_PATH, "rb");
+
+    telemetry_shown = 1;
+    if (!f)
+        return; /* compiled default: shown */
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    for (char *p = buf; *p;) {
+        char *nl = strchr(p, '\n');
+        if (nl)
+            *nl = '\0';
+        char *eq = strchr(p, '=');
+        if (eq) {
+            *eq = '\0';
+            /* trim both sides of the key, and skip comments like the map file */
+            char *k = p;
+            while (*k == ' ' || *k == '\t') k++;
+            char *ke = k + strlen(k);
+            while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t' ||
+                              ke[-1] == '\r')) *--ke = '\0';
+            char *v = eq + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            char *ve = v + strlen(v);
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' ||
+                              ve[-1] == '\r')) *--ve = '\0';
+            if (*k != '#' && strcmp(k, "telemetry") == 0) {
+                if (strcmp(v, "off") == 0 || strcmp(v, "0") == 0)
+                    telemetry_shown = 0;
+                else if (strcmp(v, "on") == 0 || strcmp(v, "1") == 0)
+                    telemetry_shown = 1;
+            }
+        }
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+}
+
+static void settings_save(void)
+{
+    map_dir();
+    FILE *f = fopen(SETTINGS_PATH, "wb");
+    if (!f) {
+        snprintf(note, sizeof note, "settings: cannot open %s (SD?)", SETTINGS_PATH);
+        return;
+    }
+    fprintf(f, "# robomaster_3ds settings -- edit on a PC if you like.\n");
+    fprintf(f, "telemetry = %s\n", telemetry_shown ? "on" : "off");
+    fclose(f);
+}
+
 /* ------------------------------------------------------- manual robot IP -- */
 
 /* defined further down: the IP screen must be able to restart a live link */
@@ -329,6 +401,11 @@ static float render_top_stock(void) {
     draw_text(4, 17, 0.42f, hot, "link %04x  tx %d  rx %d  video %d  arm %d",
               swl.link_id, swl.n_tx, swl.n_rx, swl.n_stream, swl.n_arm);
 
+    /* Hidden by the telemetry toggle: state and link counters stay, the stick
+     * echo and the 48/08 readouts go, and the log takes the room. */
+    if (!telemetry_shown)
+        return 34;
+
     float y = 34;
     draw_text(4, y, 0.42f, swl.mask ? good : dim,
               "STICK mask %u  ch0 %+5d ch1 %+5d", swl.mask, swl.off[0], swl.off[1]);
@@ -399,6 +476,11 @@ static float render_top(void) {
     draw_text(4, 2, 0.42f, session_is_active(&sess) ? good : (sess.state == ST_IDLE ? dim : warn),
               "S1 bridge %s  %s  rx %llums", sess.robot_ip, session_state_name(&sess),
               (unsigned long long)rx_age);
+
+    /* Hidden by the telemetry toggle: the link status line stays so the screen
+     * is never blank, and the log takes the room below it. */
+    if (!telemetry_shown)
+        return 18;
 
     float y = 18;
     if (t->seen & (1u << T_BATTERY))
@@ -539,7 +621,8 @@ static void render_bottom(u32 held, int aiming, float yaw, float pitch) {
         draw_text(4, 224, 0.45f, bad, "FAILSAFE - sticks zeroed");
 }
 
-/* The mapping screen.  Touch a row half, press a button, press SAVE. */
+/* The mapping screen.  Touch a row half, press a button; every change saves
+ * to the SD card at once (SAVE re-writes on demand, RESET restores defaults). */
 static void render_setup(void) {
     u32 white = C2D_Color32(230, 230, 230, 255);
     u32 dim = C2D_Color32(140, 140, 140, 255);
@@ -549,7 +632,7 @@ static void render_setup(void) {
 
     draw_text(4, 2, 0.42f, hot, "Buttons: touch a row, press a button");
     draw_text(4, 17, 0.38f, dim, "left half primary, right half secondary");
-    draw_text(4, 30, 0.38f, dim, "press the bound button again to unbind it");
+    draw_text(4, 30, 0.38f, dim, "press again to unbind - changes save at once");
 
     for (int a = 0; a < N_ACT; a++) {
         float y = SETUP_ROW_Y0 + a * SETUP_ROW_H;
@@ -669,8 +752,10 @@ int main(void) {
     fsInit();
     if (R_FAILED(archiveMountSdmc()))
         snprintf(note, sizeof note, "SD not mounted - using default buttons");
-    else
+    else {
         keymap_load();
+        settings_load();
+    }
 
     if (rm3ds_net_init() != 0) {
         /* no saved WiFi connection: keep the HUD up and explain */
@@ -747,8 +832,9 @@ int main(void) {
                     consumed = 1;
                 } else if (k == SK_RESET) {
                     keymap_default(&kmap, has_cstick);
+                    keymap_save();
                     capture_act = -1;
-                    snprintf(note, sizeof note, "defaults restored - press SAVE");
+                    snprintf(note, sizeof note, "defaults restored - saved");
                     consumed = 1;
                 } else if (k == SK_CSTICK) {
                     set_cstick(!has_cstick);
@@ -764,7 +850,9 @@ int main(void) {
                 }
             }
             /* Capture: the next button press belongs to the armed row, not to
-             * the action it normally drives. */
+             * the action it normally drives.  Every change is written to the SD
+             * card immediately: a player who closes the screen with EXIT, or
+             * the app with HOME, must not lose a mapping they just made. */
             if (capture_act >= 0 && !consumed) {
                 for (int b = BTN_A; b < N_BTN; b++) {
                     if (!(pressed & key_btn_bit((btn_t)b)))
@@ -772,11 +860,13 @@ int main(void) {
                     act_t a = (act_t)capture_act;
                     if (keymap_get(&kmap, a, capture_slot) == (btn_t)b) {
                         keymap_bind(&kmap, a, capture_slot, BTN_NONE);
-                        snprintf(note, sizeof note, "%s unbound - press SAVE",
+                        keymap_save();
+                        snprintf(note, sizeof note, "%s unbound - saved",
                                  key_act_name(a));
                     } else {
                         keymap_bind(&kmap, a, capture_slot, (btn_t)b);
-                        snprintf(note, sizeof note, "%s = %s - press SAVE",
+                        keymap_save();
+                        snprintf(note, sizeof note, "%s = %s - saved",
                                  key_act_name(a), key_btn_name((btn_t)b));
                     }
                     capture_act = -1;
@@ -850,6 +940,12 @@ int main(void) {
             if (act_pressed(pressed, ACT_SETUP)) {
                 setup_open = !setup_open;
                 capture_act = -1;
+            }
+            if (act_pressed(pressed, ACT_TELEMETRY)) {
+                telemetry_shown = !telemetry_shown;
+                settings_save();
+                snprintf(note, sizeof note, "telemetry %s",
+                          telemetry_shown ? "shown" : "hidden");
             }
         }
 

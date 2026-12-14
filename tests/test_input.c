@@ -41,6 +41,8 @@ static void test_defaults(void)
     CHECK(keymap_get(&m, ACT_CONNECT, 0) == BTN_START);
     CHECK(keymap_get(&m, ACT_IP_NEXT, 0) == BTN_SELECT);
     CHECK(keymap_get(&m, ACT_LINK, 0) == BTN_B);
+    /* telemetry defaults to X: the one face button free on every variant */
+    CHECK(keymap_get(&m, ACT_TELEMETRY, 0) == BTN_X);
 
     /* No nub: the D-pad has to carry yaw and pitch, or the robot cannot turn.
      * This is the original-3DS / 2DS case the whole feature exists for. */
@@ -52,6 +54,7 @@ static void test_defaults(void)
     /* and the rest of the map is unchanged by that choice */
     CHECK(keymap_get(&m, ACT_FIRE, 0) == BTN_ZR);
     CHECK(keymap_get(&m, ACT_CONNECT, 0) == BTN_START);
+    CHECK(keymap_get(&m, ACT_TELEMETRY, 0) == BTN_X);
 
     /* Every action name round-trips, so the save file and the on-screen table
      * cannot drift apart from the enum. */

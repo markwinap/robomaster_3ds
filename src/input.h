@@ -52,12 +52,13 @@ typedef enum {
     ACT_IP_SET,      /* open the manual IP entry screen (touch keypad) */
     ACT_LINK,        /* toggle stock (10607) <-> bus bridge */
     ACT_SETUP,       /* open the on-console mapping screen */
+    ACT_TELEMETRY,   /* toggle the telemetry readouts on the top screen */
     N_ACT
 } act_t;
 
 /* One primary and one secondary button per action.  The secondary exists so a
  * binding can be added without taking a button away from something else — the
- * 3DS has 14 mappable buttons and 13 actions. */
+ * 3DS has 14 mappable buttons and 14 actions. */
 typedef struct {
     btn_t b[2];
 } keybind_t;
@@ -132,10 +133,10 @@ int aim_from_touch(int tx, int ty, const aim_pad_t *pad, float *yaw, float *pitc
 
 /* ---- the on-console mapping screen (hit testing only; drawing is main.c) ---- */
 #define SETUP_ROW_Y0 46
-/* 13 actions x 13 px must leave the footer (buttons + status line) on the
- * 240 px screen: 46 + 13*13 = 215, footer runs to ~229, status at ~230.
- * The row text is ~10 px at 0.40 scale, so 13 px of pitch still reads. */
-#define SETUP_ROW_H  13
+/* 14 actions x 12 px must leave the footer (buttons + status line) on the
+ * 240 px screen: 46 + 14*12 = 214, footer runs to ~229, status at ~230.
+ * The row text is ~10 px at 0.40 scale, so 12 px of pitch still reads. */
+#define SETUP_ROW_H  12
 typedef enum { SK_NONE = 0, SK_SAVE, SK_RESET, SK_CSTICK, SK_EXIT } setup_key_t;
 
 /* Row index for a touch, or -1 if the touch is not on a row. */

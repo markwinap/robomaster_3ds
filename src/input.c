@@ -18,7 +18,7 @@ static const char *const act_names[N_ACT] = {
     "yaw_left", "yaw_right",
     "pitch_up", "pitch_down",
     "fire", "estop", "slow",
-    "connect", "find", "ip_next", "ip_set", "link", "setup",
+    "connect", "find", "ip_next", "ip_set", "link", "setup", "telemetry",
 };
 
 const char *key_btn_name(btn_t b)
@@ -95,6 +95,10 @@ void keymap_default(keymap_t *m, int has_cstick)
     m->bind[ACT_IP_SET].b[0] = BTN_NONE;
     m->bind[ACT_LINK].b[0] = BTN_B;
     m->bind[ACT_SETUP].b[0] = BTN_NONE; /* touch-only: the MAP corner */
+    /* X is the one face button nothing else uses on any console variant (with
+     * no C stick the D-pad takes four axes, so only X and Y stay free), which
+     * makes it the safe default for the telemetry toggle. */
+    m->bind[ACT_TELEMETRY].b[0] = BTN_X;
 }
 
 int keymap_bind(keymap_t *m, act_t a, int slot, btn_t b)
