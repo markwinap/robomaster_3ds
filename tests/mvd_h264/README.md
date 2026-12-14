@@ -104,7 +104,14 @@ example pass. `mvdstdInit()` then finishes with a `0x00090042` call whose first
 parameter is 1, looped while the status is `0x17002`. So MVD is already rendering
 with its own default config before the caller's first NAL, and the init sequence
 is not what is wrong. The harness still sends `0x00180000` itself and logs the
-Result, which is how that was confirmed.
+Result, which is how that was confirmed. That send is therefore a *second* copy of
+the in-order one `mvdstdInit()` already made, and `cmd18.txt=0` drops it — the next
+experiment on the console. If `SetConfig` then succeeds, the duplicate was what broke
+it; if it still fails, the duplicate is innocent and the next suspects are the flush
+mechanism and the config buffer's addressing: the probe slots sit back to back at a
+0x11C (284) byte stride, so each straddles 32-byte cache lines (MVD's own slot is at
+block offset 3976 = 8 mod 32), and SetConfig is handed a vaddr only, where
+ProcessVideoFrame passes a physaddr as well.
 
 The same disassembly is how the command words were checked in general: scanning
 each function's literal pool for command headers confirmed

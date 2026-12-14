@@ -127,8 +127,9 @@ static MVDSTD_Config *cfgslots;			/* linear: MVD's own config plus
  *                           simply too small.  The second run showed it was not
  *                           (200% still faulted), so this knob is now a control
  *                           rather than the leading hypothesis.
- *   sdmc:/mvd/cmd18.txt     0 or 1, default 1: whether to send MVD command
- *                           0x00180000 after mvdstdInit().  See mvd_cmd180000().
+ *   sdmc:/mvd/cmd18.txt     0 or 1, default 1: whether to send a *second* copy of
+ *                           MVD command 0x00180000 after mvdstdInit(), which
+ *                           already sends it in order.  See mvd_cmd180000().
  *   sdmc:/mvd/chunk.txt     bytes, 1024..NAL_BUF_MAX, default 65536: the piece
  *                           size used to re-feed a NAL MVD consumed nothing of.
  *                           See process_nal().
@@ -176,17 +177,25 @@ static void load_switches(void)
  * 3dbrew's MVD_Services command table lists it as "Unknown. Used during
  * initialization regardless of the operation mode", and that page's H.264 init
  * procedure is: CalculateWorkBufSize, Initialize, then 0x00050100, 0x00180000
- * and 0x001B0040.  libctru's mvdstdInit() sends Initialize, 0x00050100 and
- * 0x001B0040 -- and not 0x00180000.  That was checked by disassembling libctru's
- * mvd.o and looking for the command-header words in each function's literal
- * pool, which is also how it was confirmed that mvdstdProcessVideoFrame is
- * 0x00080142 and mvdstdRenderVideoFrame is 0x00090042 (ControlFrameRendering),
- * and that libctru does keep the 0..0x11 NAL sequence number SKATER uses.
+ * and 0x001B0040.  libctru's mvdstdInit() sends all of them, 0x00180000
+ * included: in video mode the order is Initialize (0x00010082), 0x00050100,
+ * 0x00180000, 0x001B0040.  An earlier pass here said libctru omits 0x00180000,
+ * on a literal-pool scan for command headers -- but that scan misses it, because
+ * mvdstdInit() materialises the header as a decimal immediate (mov r3, #1572864
+ * = 0x00180000, at +0x150, stored as the command word and sent) rather than as a
+ * pool word.  Reading the function instruction by instruction is also how
+ * mvdstdProcessVideoFrame = 0x00080142, mvdstdRenderVideoFrame = 0x00090042
+ * (ControlFrameRendering) and libctru's 0..0x11 NAL sequence number were
+ * confirmed.
  *
- * So SKATER and the internet browser send a command this app never sends, in
- * both operation modes.  What it does is undocumented, which is exactly why it
- * gets sent here and its Result logged: if MVD leaves something uninitialised
- * without it, a NULL frame buffer at 720p is a plausible consequence.
+ * So the harness's post-init send is a *second* copy of a command mvdstdInit()
+ * already sent in order, and cmd18.txt=0 drops it.  What 0x00180000 does is
+ * undocumented -- 3dbrew: "Unknown. Used during initialization regardless of the
+ * operation mode" -- so its Result is logged either way.  The open question the
+ * duplicate raises is whether sending it a second time is what makes SetConfig
+ * fail: every config variant has been refused with 0xd9617109 and no frame has
+ * come out, and this is the one call the harness makes that libctru's own path
+ * does not.  cmd18.txt=0 is the test.
  *
  * mvdstdHandle is a *global* .bss symbol in libctru's mvd.o (nm prints it with
  * an uppercase B), so this goes over the very same session libctru uses and no
@@ -643,7 +652,12 @@ static int setconfig_probe(MVDSTD_Config *slot, const MVDSTD_Config *ours,
 	}
 	if (chosen >= 0) {
 		flush_config(slot + chosen);
-		MVDSTD_SetConfig(slot + chosen);
+		/* The winner is re-sent last so the live config in MVD is the one the
+		 * NAL loop and render path use.  Log the Result: if the re-send is
+		 * refused while the first send was accepted, the log has to say so, or
+		 * the render gets blamed on the wrong thing. */
+		Result rr = MVDSTD_SetConfig(slot + chosen);
+		say("  re-send %s: 0x%08x\n", CFGVARS[chosen].tag, (unsigned)rr);
 	}
 	return chosen;
 }
@@ -1176,9 +1190,11 @@ static void run_fixture(const char *path)
 	say("  mvdstdInit: 0x%08x with %u B\n", (unsigned)ret, (unsigned)want);
 	memline("after mvdstdInit");
 
-	/* The command libctru omits (see mvd_cmd180000).  Sent before any NAL.
-	 * Logged before the call as well as after: if the command itself faults
-	 * inside mvd, say() has already flushed, so the log says so. */
+	/* A *second* copy of 0x00180000: mvdstdInit() already sent it in order
+	 * (see mvd_cmd180000), so cmd18.txt=0 drops this duplicate to test
+	 * whether sending it twice is what makes SetConfig fail.  Sent before
+	 * any NAL.  Logged before the call as well as after: if the command
+	 * itself faults inside mvd, say() has already flushed, so the log says so. */
 	if (cmd18) {
 		u32 st = 0xdeadbeef;
 		Result r;
