@@ -344,6 +344,23 @@ static void tweak_mvd_own(MVDSTD_Config *c, const MVDSTD_Config *ours,
 	*c = *mvd;
 }
 
+/* MVD's own state with only the output buffer filled in.  The pristine default
+ * GetConfig returns after a fresh mvdstdInit() is the one refusal in the
+ * cmd18.txt=0 run that was *not* an in!=out case: 720x576 in, 720x576 out,
+ * refused 0xD961710e.  Two fields there differ from everything else in the
+ * table -- physaddr_outdata0 == 0 and output_type == 0x00041001 instead of
+ * BGR565's 0x00040002 -- and one run cannot say which one MVD objected to.
+ * This fills in only outdata0: accepted, the trigger was the missing output
+ * buffer; refused 0xD961710e again, the trigger is the output type or
+ * something else in the default.  Probe only at any stream size above 240x400:
+ * a 720x576 output does not fit the output buffer. */
+static void tweak_mvd_out0(MVDSTD_Config *c, const MVDSTD_Config *ours,
+                           const MVDSTD_Config *mvd)
+{
+	*c = *mvd;
+	c->physaddr_outdata0 = ours->physaddr_outdata0;
+}
+
 /* MVD's own state with only the sizes and the output buffer moved to ours: the
  * SKATER recipe, as far as it can be reconstructed. */
 static void tweak_mvd_dims(MVDSTD_Config *c, const MVDSTD_Config *ours,
@@ -512,10 +529,13 @@ static void tweak_ours_smallin(MVDSTD_Config *c, const MVDSTD_Config *ours,
 	c->inheight = 240;
 }
 
-/* Probe only: does the *scale factor* matter?  Output equal to input, which is
- * what the devkitPro example does (its video is 240x400 and its output is
- * 240x400).  Never used for a real run: our output buffer only holds 240x400
- * BGR565, so a 1280x720 output would be written straight past the end of it. */
+/* Does the *scale factor* matter?  Output equal to input, which is what the
+ * devkitPro example does (its video is 240x400 and its output is 240x400) --
+ * and what the cmd18.txt=0 run says MVD requires: every accepted variant had
+ * out == in, every 0xD961710d refusal had out != in.  Usable whenever the
+ * stream's own geometry fits the output buffer (cfg_unusable decides, per
+ * stream): a 320x240 stream's 153600 B output fits the 192000 B buffer, a
+ * 1280x720 stream's does not and would be written straight past its end. */
 static void tweak_ours_bigout(MVDSTD_Config *c, const MVDSTD_Config *ours,
                               const MVDSTD_Config *mvd)
 {
@@ -569,38 +589,48 @@ static void flush_config(const void *c)
 	GSPGPU_FlushDataCache(c, (sizeof(MVDSTD_Config) + 63) & ~63);
 }
 
-/* `usable` is 0 for variants that are only allowed to answer a question.  A
- * config whose dimensions do not match the stream being fed would decode the
- * picture into the wrong geometry, so those results are logged but never left
- * live in MVD.  `mvd_based` marks the variants that start from MVD's own state:
- * if GetConfig failed there is no such state, and trying them would just send
+/* Whether a variant may become the live config is decided per stream, at
+ * runtime, by cfg_unusable() -- not by a flag in this table.  The
+ * cmd18.txt=0 run settled the rule across 14 variants x 2 probe points with
+ * zero exceptions: MVD accepts a config if and only if its output geometry
+ * equals its input geometry.  Every accepted variant had in==out; every
+ * 0xD961710d refusal had in!=out.  On top of MVD's rule the harness needs two
+ * things of its own: the input must be the stream's real size (a config with
+ * the wrong input geometry decodes into a frame store sized for different
+ * dimensions -- run 4's crash), and the output has to fit the linear buffer
+ * MVD DMAs it into, or the render writes past the end of it.
+ *
+ * `mvd_based` marks the variants that start from MVD's own state: if
+ * GetConfig failed there is no such state, and trying them would just send
  * libctru's config again under another name. */
 static const struct cfgvar {
 	const char *tag;
-	int usable;
 	int mvd_based;
 	void (*tweak)(MVDSTD_Config *c, const MVDSTD_Config *ours,
 	              const MVDSTD_Config *mvd);
 } CFGVARS[] = {
-	/* the baseline: exactly what libctru builds.  Known to fail in three runs;
-	 * kept so the table has a reference point in the same run. */
-	{ "ours", 1, 0, NULL },
+	/* the baseline: exactly what libctru builds -- in = the stream, out = the
+	 * framebuffer's 240x400.  Refused whenever the stream is not 240x400,
+	 * because that makes it an in!=out config; kept so the table has a
+	 * reference point in the same run. */
+	{ "ours", 0, NULL },
 	/* the shape the devkitPro example sends and MVD accepts on hardware */
-	{ "ours+ex", 0, 0, tweak_ours_example },
-	{ "mvd-own", 0, 1, tweak_mvd_own },
-	{ "mvd-own+dims", 1, 1, tweak_mvd_dims },
+	{ "ours+ex", 0, tweak_ours_example },
+	{ "mvd-own", 1, tweak_mvd_own },
+	{ "mvd-own+out0", 1, tweak_mvd_out0 },
+	{ "mvd-own+dims", 1, tweak_mvd_dims },
 	/* SKATER's exact field list on top of MVD's own state: what a shipping
 	 * title actually sends, as closely as a homebrew can reconstruct it. */
-	{ "mvd+skater", 1, 1, tweak_mvd_skater },
-	{ "ours+out1", 1, 0, tweak_ours_out1 },
-	{ "ours+crop", 1, 0, tweak_ours_crop },
-	{ "ours+ovr", 1, 0, tweak_ours_ovr },
-	{ "ours+all", 1, 0, tweak_ours_all },
-	{ "ours+a8", 1, 0, tweak_ours_a8 },
-	{ "ours+range", 1, 0, tweak_ours_range },
-	{ "ours+skater", 1, 0, tweak_ours_skater },
-	{ "ours+smallin", 0, 0, tweak_ours_smallin },
-	{ "ours+bigout", 0, 0, tweak_ours_bigout },
+	{ "mvd+skater", 1, tweak_mvd_skater },
+	{ "ours+out1", 0, tweak_ours_out1 },
+	{ "ours+crop", 0, tweak_ours_crop },
+	{ "ours+ovr", 0, tweak_ours_ovr },
+	{ "ours+all", 0, tweak_ours_all },
+	{ "ours+a8", 0, tweak_ours_a8 },
+	{ "ours+range", 0, tweak_ours_range },
+	{ "ours+skater", 0, tweak_ours_skater },
+	{ "ours+smallin", 0, tweak_ours_smallin },
+	{ "ours+bigout", 0, tweak_ours_bigout },
 };
 #define NCFGVARS ((int)(sizeof CFGVARS / sizeof CFGVARS[0]))
 /* Two more slots in the same linear allocation: MVD's own state, read back
@@ -610,44 +640,87 @@ static const struct cfgvar {
 #define OURS_SLOT	(NCFGVARS + 1)
 #define NSLOTS		(NCFGVARS + 2)
 
-/* Returns the index of the config MVD accepted, or -1 if none of them were.
- * The winner is re-sent last, so the live config in MVD is the one the NAL loop
- * and the render path will use, whatever the probe tried in between. */
+/* The stream being fed, from its SPS.  run_fixture() sets these before the
+ * first probe; the usability rule below is a statement about *this* stream,
+ * so it has to know it. */
+static u32 stream_w, stream_h;
+
+/* Why config `c` cannot be the live one for this stream, or NULL if it can.
+ *
+ * MVD's own rule, established by the cmd18.txt=0 run: out == in is necessary
+ * -- all eleven in!=out variants were refused 0xD961710d at both probe
+ * points, twenty-two of twenty-two -- and nearly sufficient: the one in==out
+ * refusal was MVD's pristine default (out0 == 0, output_type 0x41001),
+ * refused 0xD961710e for a non-geometric reason.  The harness adds two
+ * requirements of its own: the input must be the stream's geometry (otherwise
+ * MVD decodes into a frame store sized for different dimensions -- run 4's
+ * crash was exactly that), and the BGR565 output must fit the linear buffer
+ * it is DMA'd into, which holds OUT_BYTES. */
+static const char *cfg_unusable(const MVDSTD_Config *c)
+{
+	if (c->inwidth != stream_w || c->inheight != stream_h)
+		return "input geometry is not the stream's";
+	if (c->outwidth != c->inwidth || c->outheight != c->inheight)
+		return "output geometry != input geometry, which MVD refuses";
+	if ((u64)c->outwidth * c->outheight * 2u > (u64)OUT_BYTES)
+		return "output does not fit the output buffer";
+	return NULL;
+}
+
+/* Returns the index of the config that became the live one, or -1 if none of
+ * them could be.  A variant becomes the live one when MVD accepts it *and*
+ * cfg_unusable() says nothing.  The winner is re-sent last, so the live config
+ * in MVD is the one the NAL loop and the render path will use, whatever the
+ * probe tried in between.
+ *
+ * cfg_last_ok records the last variant MVD accepted at all, usable or not --
+ * that is MVD's live config afterwards, and it is not the same thing as "no
+ * config was accepted".  The cmd18.txt=0 run's log conflated the two and told
+ * the reader MVD kept its pristine 720x576 default, when in fact a
+ * geometrically valid variant (ours+bigout) had been live all along; the raw
+ * ControlFrameRendering with it came back 0x17000 OK. */
+static int cfg_last_ok = -1;
+
 static int setconfig_probe(MVDSTD_Config *slot, const MVDSTD_Config *ours,
                            const MVDSTD_Config *mvd, int mvd_ok)
 {
 	int chosen = -1;
 
+	cfg_last_ok = -1;
 	for (int i = 0; i < NCFGVARS; i++) {
 		MVDSTD_Config *c = slot + i;
+		const char *why;
 		Result r;
 
 		if (CFGVARS[i].mvd_based && !mvd_ok) {
-			say("  SetConfig %-12s: skipped, GetConfig gave no state\n",
+			say("  SetConfig %-13s: skipped, GetConfig gave no state\n",
 			    CFGVARS[i].tag);
 			continue;
 		}
 		*c = *ours;
 		if (CFGVARS[i].tweak) CFGVARS[i].tweak(c, ours, mvd);
 		flush_config(c);
-		say("  SetConfig %-12s: ", CFGVARS[i].tag);
+		say("  SetConfig %-13s: ", CFGVARS[i].tag);
 		r = MVDSTD_SetConfig(c);
 		say("0x%08x\n", (unsigned)r);
 		if (r == MVD_STATUS_OK) {
-			if (CFGVARS[i].usable) {
-				/* First accepted usable variant wins, so the choice is
-				 * the same whatever the table order and whatever else
-				 * happened to be accepted; every answer is still in the
-				 * log above. */
+			cfg_last_ok = i;
+			why = cfg_unusable(c);
+			if (!why) {
+				/* First usable variant wins, so the choice is the
+				 * same whatever the table order and whatever else
+				 * happened to be accepted; every answer is still in
+				 * the log above. */
 				if (chosen < 0) {
 					chosen = i;
-					say("  ^^ accepted, will be used\n");
+					say("  ^^ accepted and usable for a %ux%u stream, "
+					       "will be used\n", (unsigned)stream_w,
+					       (unsigned)stream_h);
 				} else
 					say("  ^^ accepted, but %s is already the "
 					       "choice\n", CFGVARS[chosen].tag);
 			} else
-				say("  ^^ accepted, probe only: dimensions are not the "
-				       "stream's, not used\n");
+				say("  ^^ accepted, probe only: %s\n", why);
 		}
 	}
 	if (chosen >= 0) {
@@ -764,16 +837,45 @@ static void probe_config(const char *when, const MVDSTD_Config *ours)
 			log_config_diff("sent", "mvd now", cfg_live, mvd);
 		} else
 			say("  GetConfig after SetConfig failed\n");
-	} else {
-		say("  !! no config accepted: MVD keeps its own 720x576 default, so "
-		       "the render will not work\n");
+	} else if (cfg_last_ok >= 0) {
+		const MVDSTD_Config *last = cfgslots + cfg_last_ok;
+		u64 ob = (u64)last->outwidth * last->outheight * 2u;
+
+		/* Variants were accepted, but none is usable for this stream.  MVD's
+		 * live config is the last accepted one -- name it, because "MVD keeps
+		 * its own default" is what the last run's log said and it was wrong:
+		 * a geometrically valid config was live and rendering fine. */
+		say("  !! no config usable for a %ux%u stream: MVD's live config is "
+		       "now %s (%ux%u in, %ux%u out), not its pristine default -- "
+		       "the render will be skipped\n", (unsigned)stream_w,
+		       (unsigned)stream_h, CFGVARS[cfg_last_ok].tag,
+		       (unsigned)last->inwidth, (unsigned)last->inheight,
+		       (unsigned)last->outwidth, (unsigned)last->outheight);
 		/* The other half of mvdstdRenderVideoFrame(): what MVD does with its
 		 * own live config, which is the state the example's video path
 		 * reaches without ever calling SetConfig by hand.  Only asked at the
 		 * second probe point: ControlFrameRendering before the first NAL
 		 * would move MVD's state and make the NAL loop uncomparable with the
-		 * three runs already logged. */
-		if (cfg_stage >= 2) mvd_render_raw();
+		 * runs already logged.  And only safe when the live config's output
+		 * fits the output buffer and points at it: the command DMAs the
+		 * picture to physaddr_outdata0 with no length check. */
+		if (cfg_stage >= 2) {
+			if (ob <= (u64)OUT_BYTES &&
+			    last->physaddr_outdata0 == osConvertVirtToPhys(outbuf))
+				mvd_render_raw();
+			else if (ob > (u64)OUT_BYTES)
+				say("  ControlFrameRendering skipped: live output is "
+				       "%ux%u (%llu B), the output buffer holds %u B\n",
+				       (unsigned)last->outwidth,
+				       (unsigned)last->outheight, ob,
+				       (unsigned)OUT_BYTES);
+			else
+				say("  ControlFrameRendering skipped: live config's "
+				       "output buffer is not the harness's\n");
+		}
+	} else {
+		say("  !! no config accepted at all: MVD keeps its pristine default "
+		       "(720x576, no output buffer), so the render will not work\n");
 	}
 }
 
@@ -862,10 +964,10 @@ static Result feed(u32 pos, u32 size, MVDSTD_ProcessNALUnitOut *out)
  * counted separately and the NAL loop keeps going. */
 static int process_nal(const u8 *data, u32 off, u32 len,
                        int *frames, int *nals, unsigned *hist, Result *first_err,
-                       unsigned *render_err)
+                       unsigned *render_err, unsigned *render_skip)
 {
 	MVDSTD_ProcessNALUnitOut out;
-	MVDSTD_Config *config = cfg_live ? cfg_live : cfg_ours;
+	MVDSTD_Config *config;
 	int type = data[off + 3] & 0x1f;	/* the byte after the 3-byte prefix */
 	Result r, rr;
 	u32 consumed;
@@ -995,7 +1097,26 @@ static int process_nal(const u8 *data, u32 off, u32 len,
 		probe_config("at the first frame-ready NAL, as the example does",
 		             cfg_ours);
 	}
-	config = cfg_live ? cfg_live : cfg_ours;	/* the probe may have just won */
+
+	/* Render with the config the probe left live, and only with that one.
+	 * The old fallback -- cfg_ours whenever nothing usable was accepted -- is
+	 * precisely the config MVD refuses: mvdstdRenderVideoFrame() sends
+	 * SetConfig before it renders, so the fallback re-sent a config MVD had
+	 * already turned down (in != out -> 0xD961710d, 24 times in the
+	 * cmd18.txt=0 run) while MVD's own live config -- the last accepted probe
+	 * variant -- sat there rendering fine.  When no variant is usable for
+	 * this stream the render is skipped and counted: MVD's live config may
+	 * still decode, but its output either does not fit the output buffer or
+	 * is not the stream's geometry, and either way there is no picture worth
+	 * DMA'ing. */
+	if (!cfg_live) {
+		say("  RenderVideoFrame skipped after NAL %d: no usable config "
+		       "for a %ux%u stream\n", *nals, (unsigned)stream_w,
+		       (unsigned)stream_h);
+		(*render_skip)++;
+		return 0;
+	}
+	config = cfg_live;	/* the probe may have just won */
 
 	/* Render into our own linear buffer, then copy it to the top screen.
 	 *
@@ -1013,7 +1134,13 @@ static int process_nal(const u8 *data, u32 off, u32 len,
 	 * `transpose=1`).  MVD does not rotate, so the picture comes out sideways
 	 * and aspect-distorted, and libctru set the top framebuffer up as BGR8
 	 * while MVD writes BGR565.  Both cosmetic: the verdict this program exists
-	 * to produce is the status histogram, not the picture. */
+	 * to produce is the status histogram, not the picture.
+	 *
+	 * The copy length is the framebuffer's, not the live config's: when the
+	 * accepted variant's output is smaller than 240x400 (a 320x240 stream
+	 * writes 153600 of the 192000 B), the tail of the screen keeps whatever
+	 * outbuf and the framebuffer already held.  In-bounds either way --
+	 * outbuf is OUT_BYTES-sized -- and the geometry mapping is its own job. */
 	config->physaddr_outdata0 = osConvertVirtToPhys(outbuf);
 	flush_config(config);	/* the physaddr above is a fresh store */
 	rr = mvdstdRenderVideoFrame(config, true);
@@ -1080,7 +1207,7 @@ static void run_fixture(const char *path)
 	H264Sps sps;
 	MVDSTD_Config config;
 	Result ret;
-	unsigned hist[8], render_err = 0;
+	unsigned hist[8], render_err = 0, render_skip = 0;
 	int frames = 0, nals = 0, plen, nlen, consec = 0;
 	Result first_err = 0;
 	FILE *f;
@@ -1117,6 +1244,10 @@ static void run_fixture(const char *path)
 	say("  SPS %dx%d (%d MB/frame), %s@%d.%d, refs=%d, frame_num=%d bits\n",
 	       sps.width, sps.height, sps.mbs, h264_profile_name(sps.profile),
 	       sps.level / 10, sps.level % 10, sps.refs, sps.fn_bits);
+	/* The probe's usability rule is a statement about *this* stream (see
+	 * cfg_unusable), so it has to know the stream before the first probe. */
+	stream_w = sps.width;
+	stream_h = sps.height;
 
 	/* Size the work buffer with MVD's own procedure.  Never
 	 * MVD_DEFAULT_WORKBUF_SIZE: that is the browser's 854x480@3.2 number
@@ -1253,17 +1384,23 @@ static void run_fixture(const char *path)
 	 * the service, and tells us nothing about MVD's ceiling, so skip it and say
 	 * why. */
 	if (!cfg_live) {
-		const MVDSTD_Config *live = cfgslots + MVD_SLOT;
+		/* MVD's live config is the last variant the probe got accepted --
+		 * not the pristine default GetConfig returned, unless nothing at
+		 * all was accepted.  The frame store follows *that* geometry, so
+		 * this is the geometry to compare the stream against. */
+		const MVDSTD_Config *live = cfg_last_ok >= 0
+			? cfgslots + cfg_last_ok : cfgslots + MVD_SLOT;
 		u32 livemb = (live->inwidth / 16u) * (live->inheight / 16u);
 		u32 strmmb = (sps.width / 16u) * (sps.height / 16u);
 
 		if (strmmb > livemb) {
-			say("  !! stream is %ux%u MB but MVD's live config is still "
-			       "%ux%u (%ux%u MB): feeding it would overrun the frame "
-			       "store and fault the service -- fixture skipped\n",
+			say("  !! stream is %ux%u MB but MVD's live config is "
+			       "%ux%u (%ux%u MB)%s: feeding it would overrun the "
+			       "frame store and fault the service -- fixture skipped\n",
 			       sps.width / 16, sps.height / 16,
 			       live->inwidth, live->inheight,
-			       live->inwidth / 16, live->inheight / 16);
+			       live->inwidth / 16, live->inheight / 16,
+			       cfg_last_ok >= 0 ? " (last accepted variant)" : "");
 			free(data);
 			return;
 		}
@@ -1281,7 +1418,7 @@ static void run_fixture(const char *path)
 		u32 off, len = nal_span(size, sc, plen, nx, nlen, &off);
 		if (len > 4) {
 			if (process_nal(data, off, len, &frames, &nals, hist,
-			               &first_err, &render_err))
+			               &first_err, &render_err, &render_skip))
 				consec++;
 			else
 				consec = 0;
@@ -1295,8 +1432,8 @@ static void run_fixture(const char *path)
 		if (hidKeysDown() & KEY_B) { say("  aborted by user\n"); break; }
 	}
 
-	say("  NALs processed %d, frames rendered %d, render failures %u\n",
-	       nals, frames, render_err);
+	say("  NALs processed %d, frames rendered %d, render failures %u, "
+	       "renders skipped %u\n", nals, frames, render_err, render_skip);
 	say("  status OK=%u PARAMSET=%u BUSY=%u FRAMEREADY=%u INCOMPLETE=%u FLAG=%u\n",
 	       hist[0], hist[1], hist[2], hist[3], hist[4], hist[7]);
 	/* The verdict is about the decoder, not the render: a refused config shows
@@ -1304,10 +1441,10 @@ static void run_fixture(const char *path)
 	 * is exactly the mistake the last three runs made. */
 	say("  verdict: %s\n",
 	       frames ? "decoded" : (first_err ? "NALs refused" : "no frame came out"));
-	if (render_err && !frames)
-		say("  note: every render failed, so the picture was never asked for -- "
-		       "read the config probe above before concluding anything about "
-		       "the decoder\n");
+	if ((render_err || render_skip) && !frames)
+		say("  note: no render succeeded, so the picture was never asked for "
+		       "-- read the config probe above before concluding anything "
+		       "about the decoder\n");
 
 	mvdstdExit();
 	free(data);

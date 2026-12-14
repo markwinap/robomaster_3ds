@@ -14,11 +14,12 @@ video reaches a 3DS at all (NOTES/14 §1.4.6):
    faulted inside `mvd` at 720p with 5 reference frames, so the reference count
    and the resolution are both still open (§1.4.6).
 
-4. **What configuration will MVD accept?** Run 3 showed the answer to 3 was being
-   measured with no configuration in place at all: `MVDSTD_SetConfig` returned
-   `0xD9617109` in every fixture of every run, and `mvdstdRenderVideoFrame()`
-   sends `ControlFrameRendering` only after a SetConfig it accepted. See "The
-   configuration probe".
+4. **What configuration will MVD accept?** Settled by run 5:
+   `MVDSTD:SetConfig` refuses every config whose output geometry differs from
+   its input (`0xD961710d`, twenty-two of twenty-two attempts), and accepts
+   every in==out config except MVD's pristine default (`0xD961710e`). Run 3's
+   `0xD9617109` everywhere was the harness's duplicate `0x00180000`, gone with
+   `cmd18.txt=0`. See "Run 5: the geometric rule".
 
 All four are settled by feeding MVD synthetic streams with the S1's shape and
 reading its status codes. No robot, no network, no risk of actuating anything.
@@ -137,10 +138,10 @@ sequence number SKATER uses.
 
 Reading the outcome:
 
-- no config variant accepted → the decoder's limits are still unmeasured: the
+- no usable config accepted → the decoder's limits are still unmeasured: the
   histogram says what MVD does with no configuration, which is not a condition
-  worth concluding from. Read `mvd-own` and the diff table instead and find the
-  field.
+  worth concluding from. The log names the live config via `cfg_last_ok`; if
+  none is named, read the probe results against the run-5 geometric rule.
 - `G` or `L` fails → the harness, not MVD: nothing else is evidence yet.
 - `M` passes, `A` fails → a per-call NAL size cap, not 720p. Re-feed in
   `chunk.txt` pieces, and trust `B`..`F`.
@@ -435,10 +436,62 @@ larger than the live config's therefore faults the service and yields no
 histogram, so the harness now compares the stream's macroblock count against the
 live config's and skips the fixture with an explanation instead.
 
+## Run 5: the geometric rule
+
+One fixture (`G` 320x240), one change from run 4: `cmd18.txt=0`, dropping the
+harness's post-init copy of MVD command `0x00180000` — libctru's
+`mvdstdInit()` already sends it in order (NOTES/14 §1.4.7, commit dfbf86f).
+The duplicate was what left MVD in a state that refused SetConfig wholesale:
+`0xD9617109` appeared 28 times in run 4 and **zero times** here. With it gone
+the probe could finally be read, and what it reads is geometry (NOTES/14
+§1.4.8):
+
+- **SetConfig refuses out != in.** All eleven in!=out variants, at both probe
+  points — twenty-two attempts, zero exceptions — came back `0xD961710d`.
+- Every in==out variant was accepted except MVD's pristine default (probe 1),
+  which came back `0xD961710e`: it is in==out (720x576) but carries
+  `out0 == 0` and `output_type 0x00041001`, which matches none of libctru's
+  documented output types. The new `mvd-own+out0` variant — MVD's pristine
+  state with only `physaddr_outdata0` filled — discriminates the two at
+  probe 1 of the next run.
+- **SetConfig stores what you send.** Probe 2's GetConfig returns
+  `ours+bigout` byte for byte: in 320x240, out 320x240, `out_type 0x00040002`,
+  `out0 = 2022c000` = the output buffer's physaddr, `flag_x104 = 1`,
+  overrides 320/240, `x0A8 = 1`. The old run's "MVD keeps its own 720x576
+  default" was wrong: bigout was live from probe 1 on, and the timing
+  question is settled — MVD takes a config when offered and keeps it.
+- **The 24 render failures were the harness's fallback, not MVD's.** The old
+  table marked `usable` at compile time, and both accepted variants
+  (`ours+ex`, `ours+bigout`) were marked unusable, so nothing was chosen and
+  every render re-sent `cfg_ours` (in != out) — `0xD961710d` x 24. A raw
+  `ControlFrameRendering` against MVD's actual live config returned `0x17000`
+  OK. Rendering was never the problem; the fallback was.
+- The decoder was healthy: 28 NALs, PARAMSET x3, INCOMPLETE x1, FRAMEREADY
+  x24, no crash.
+
+The harness now decides usability at runtime (`cfg_unusable()`): the input
+must be the stream's geometry, the output must equal the input (MVD's rule),
+and the BGR565 output must fit `OUT_BYTES` — `ControlFrameRendering` DMAs to
+`physaddr_outdata0` with no length check. The winner is re-sent last and
+named via `cfg_last_ok`; renders are gated on the live output fitting the
+buffer and are skipped-and-counted (`render_skip`) otherwise — the safe
+verdict for 864x480 or 720p streams, whose in==out output (829440 B,
+1843200 B) exceeds the 192000 B buffer. For `G` this flips the outcome:
+`ours+bigout` (320x240 in and out, 153600 B) becomes usable and live, and the
+renders should return `0x17000` and land the picture. The picture is sideways
+— a 320x240 output blitted as 240x400 — which is cosmetic (see Caveats).
+
 ## What each status means
 
 `0x17000` OK, `0x17001` PARAMSET (SPS/PPS accepted), `0x17002` BUSY (retried),
 `0x17003` FRAMEREADY, `0x17004` INCOMPLETEPROCESSING, `0x17007` NALUPROCFLAG.
+
+On the SetConfig side, run 5 established: `0xD961710D` = output geometry !=
+input geometry; `0xD961710E` = MVD's pristine default refused (in==out, but
+`out0 == 0` and undocumented `output_type 0x00041001`); `0xD9617109` = the
+duplicate-`0x00180000` state, gone with `cmd18.txt=0`. All three are MVD's
+module-92 codes under 3dbrew's layout (desc bits 0–9, module bits 10–17,
+summary bits 21–26); only `0xD961710F` ("Invalid configuration") is documented.
 
 The last one is a trap worth knowing: `mvdstdProcessVideoFrame`'s `flag`
 argument must be **0**. When it is non-zero MVD returns `0x17007` for
