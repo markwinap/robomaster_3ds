@@ -86,7 +86,6 @@ files.
 | `sdmc:/mvd/only.txt` | one letter, `A`..`M`: run only that fixture |
 | `sdmc:/mvd/wbfactor.txt` | percent of MVD's own work-buffer number to allocate, 25..800, default 200 |
 | `sdmc:/mvd/cmd18.txt` | `0` skips the harness's own copy of MVD command `0x00180000`; default `1`. A control, not a fix: `mvdstdInit()` sends it too |
-| `sdmc:/mvd/chunk.txt` | bytes, 1024..1MB, default 65536: piece size used to re-feed a NAL MVD consumed nothing of |
 
 `only.txt` matters because a fault inside MVD kills the whole app — the faulting
 process is the `mvd` service, not us — so re-running one fixture alone is the
@@ -143,8 +142,11 @@ Reading the outcome:
   worth concluding from. The log names the live config via `cfg_last_ok`; if
   none is named, read the probe results against the run-5 geometric rule.
 - `G` or `L` fails → the harness, not MVD: nothing else is evidence yet.
-- `M` passes, `A` fails → a per-call NAL size cap, not 720p. Re-feed in
-  `chunk.txt` pieces, and trust `B`..`F`.
+- `M` passes, `A` fails → not a size cap: run 3 killed that theory and run 7
+  buried the re-feed experiment -- splitting A's 72 KB NAL into 64 KB pieces
+  feeds MVD a truncated slice and faults it. Compare the NAL-level statuses
+  instead: A's over-64 KB NALs are refused INCOMPLETEPROCESSING exactly like
+  smaller ones. Then trust `B`..`F`.
 - `A` passes, `B` fails → single slice is mandatory, so the `3f/09` id 1004
   probe (`tools/stream_res_probe.py` in the parent repo) is the whole game.
 - `A` and `C` pass → the missing IDR is survivable.
@@ -328,8 +330,10 @@ below it. So the harness does two things with an incomplete NAL:
 - if MVD consumed *part* of it, the tail is fed back, which is what 3dbrew's
   `remaining_size` ("total remaining unprocessed input data ... `Buffer_end_pos =
   bufsize - this value`") reads like the caller is supposed to do;
-- if MVD consumed *none* of it, the same NAL is re-sent in `chunk.txt`-sized
-  pieces, which is how a per-call input cap would show up.
+- if MVD consumed *none* of it, it is logged and skipped. Re-sending it in
+  pieces was run 7's crash: a truncated slice faults MVD, and the whole
+  oversized NAL is refused exactly like a small one, so there is no per-call
+  cap left to test.
 
 ## Run 3: the 64 KB cap is dead, and every IDR was refused
 

@@ -51,9 +51,11 @@ static const char *FIXTURES[] = {
 					   is wrong and no 720p result means
 					   anything. */
 	"sdmc:/mvd/M_s1_idr_lowbr.264",	/* 720p, 1 slice, IDR, refs 5 at 600 kbit/s:
-					   A with every NAL under 64 KB.  If M decodes
-					   and A does not, MVD has a per-call input
-					   cap and 720p itself is fine. */
+					   A with every NAL under 64 KB -- the control for
+					   A's oversized NALs.  Run 7 answered the cap
+					   question: the whole 72 KB NAL is refused
+					   exactly like a small one, and splitting it
+					   faults MVD, so M and A should behave alike. */
 	"sdmc:/mvd/B_s3_idr.264",	/* 3 slices, IDR, refs 5, Main@3.1: the
 					   multi-slice question, and its NALs are all
 					   under 27 KB, so a cap cannot excuse it. */
@@ -66,8 +68,10 @@ static const char *FIXTURES[] = {
 	"sdmc:/mvd/J_s1_idr_ref3.264",	/* 720p ref sweep: four frame buffers. */
 	"sdmc:/mvd/K_s1_idr_ref4.264",	/* 720p ref sweep: five frame buffers. */
 	"sdmc:/mvd/A_s1_idr.264",	/* 1 slice, IDR, refs 5, @3.1, 1500 kbit/s:
-					   two NALs over 64 KB.  Last, and its chunk
-					   retry is what tests the cap. */
+					   two NALs over 64 KB.  Run 7 crashed here: the
+					   harness's 64 KB split retry fed MVD a
+					   truncated slice and faulted it.  The split
+					   is gone; A now runs to completion. */
 };
 #define NFIXTURES ((int)(sizeof FIXTURES / sizeof FIXTURES[0]))
 
@@ -118,7 +122,7 @@ static MVDSTD_Config *cfgslots;			/* linear: MVD's own config plus
  * is clamped to the framebuffer's own size, which is far smaller. */
 #define OUT_BYTES	(1280 * 720 * 2)
 
-/* Four optional one-line files make the crash-localising runs possible without
+/* Three optional one-line files make the crash-localising runs possible without
  * rebuilding:
  *
  *   sdmc:/mvd/only.txt      a fixture letter (G,L,M,H..K,A..F).  Only that
@@ -137,14 +141,10 @@ static MVDSTD_Config *cfgslots;			/* linear: MVD's own config plus
  *   sdmc:/mvd/cmd18.txt     0 or 1, default 1: whether to send a *second* copy of
  *                           MVD command 0x00180000 after mvdstdInit(), which
  *                           already sends it in order.  See mvd_cmd180000().
- *   sdmc:/mvd/chunk.txt     bytes, 1024..NAL_BUF_MAX, default 65536: the piece
- *                           size used to re-feed a NAL MVD consumed nothing of.
- *                           See process_nal().
  */
 static char only;
 static int wbfactor = 200;
 static int cmd18 = 1;
-static int chunk = 0x10000;	/* 64 KB: the size the 72 KB IDR straddles */
 
 /* First decimal number in the file, or -1 if the file is absent or has none. */
 static int read_num(const char *path)
@@ -175,8 +175,6 @@ static void load_switches(void)
 	if (v >= 25 && v <= 800) wbfactor = v;
 	v = read_num("sdmc:/mvd/cmd18.txt");
 	if (v == 0) cmd18 = 0;
-	v = read_num("sdmc:/mvd/chunk.txt");
-	if (v >= 1024 && v <= NAL_BUF_MAX) chunk = v;
 }
 
 /* MVD command 0x00180000: header word only, no parameters.
@@ -1043,34 +1041,22 @@ static int process_nal(const u8 *data, u32 off, u32 len,
 	 * the caller being expected to hand over the tail again.  So when MVD made
 	 * progress, do exactly that and see whether the NAL finishes.
 	 *
-	 * When it consumed *nothing* -- which is what the 72 KB IDR of every 720p
-	 * fixture did, in both runs -- re-sending the same bytes is pointless.
-	 * What has not been ruled out is a per-call input cap: 72540 B is just
-	 * over 64 KB, every other NAL in those runs was under it and was consumed
-	 * exactly, and the fault came one NAL later, when MVD tried to build a
-	 * picture whose IDR it had never seen.  So re-send the same NAL in
-	 * `chunk`-sized pieces and watch how far it gets.  If it finishes, the
-	 * harness was handing MVD oversized NALs -- and the robot's own slices, at
-	 * 12-15 KB, were never the problem. */
+	 * When it consumed *nothing* -- which is what the 72 KB IDR of the 720p
+	 * fixtures did -- there is nothing to hand back, and the experiment that
+	 * tried to force progress is what run 7 crashed on: re-sending the NAL in
+	 * 64 KB pieces feeds MVD a truncated slice, and MVD faults on one.  The
+	 * whole 72540 B NAL came back INCOMPLETEPROCESSING without faulting, the
+	 * same as the 22 KB IDR of the 320x240 fixture, so there is no per-call
+	 * input cap to find -- oversized NALs are refused exactly like small ones
+	 * -- and the robot's own slices, at 12-15 KB and whole, were never the
+	 * problem.  Log and move on; the split path is gone, not gated. */
 	consumed = out.remaining_size <= len ? len - out.remaining_size : 0;
 	if (r == MVD_STATUS_INCOMPLETEPROCESSING && out.remaining_size) {
-		if (!consumed && len > (u32)chunk) {
-			say("  !! 0 of %u B consumed: retrying in %d B pieces, which is "
-			       "how a per-call input cap would show up\n",
-			       (unsigned)len, chunk);
-			for (u32 p = 0; p < len && ++loops < 64; p += (u32)chunk) {
-				u32 n = len - p < (u32)chunk ? len - p : (u32)chunk;
-
-				r = feed(p, n, &out);
-				if (!MVD_CHECKNALUPROC_SUCCESS(r))
-					break;
-				if (out.remaining_size >= n) {
-					say("  !! piece at %u consumed nothing: stop\n",
-					       (unsigned)p);
-					break;
-				}
-			}
-		} else if (consumed && consumed < len) {
+		if (!consumed)
+			say("  !! 0 of %u B consumed: skipped, not split -- MVD "
+			   "faults on truncated slices (run 7's crash dump)\n",
+			   (unsigned)len);
+		else if (consumed < len) {
 			say("  feeding the %u B tail back, as documented\n",
 			       (unsigned)(len - consumed));
 			while (consumed < len && ++loops < 64) {
