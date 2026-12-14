@@ -109,7 +109,14 @@ static u8 *nalbuf;				/* linear, MVD input staging */
 static u8 *outbuf;				/* linear, where MVD writes its RGB */
 static MVDSTD_Config *cfgslots;			/* linear: MVD's own config plus
 						   the probe variants */
-#define OUT_BYTES	(OUT_W * OUT_H * 2)	/* BGR565, same size as the top fb */
+/* The output buffer has to hold the in==out BGR565 output MVD's rule forces
+ * for the largest stream this harness meets: 1280x720 (fixtures A..F, H..M),
+ * 1843200 B.  The old 240x400-sized 192000 B buffer fit only G_small's
+ * 320x240 output, so every 720p fixture skipped its renders.  Linear had
+ * ~31 MB free with the small buffer (run 6's log), so this costs 1.65 MB
+ * and leaves the design fixtures renderable; the blit to the top framebuffer
+ * is clamped to the framebuffer's own size, which is far smaller. */
+#define OUT_BYTES	(1280 * 720 * 2)
 
 /* Four optional one-line files make the crash-localising runs possible without
  * rebuilding:
@@ -534,8 +541,10 @@ static void tweak_ours_smallin(MVDSTD_Config *c, const MVDSTD_Config *ours,
  * and what the cmd18.txt=0 run says MVD requires: every accepted variant had
  * out == in, every 0xD961710d refusal had out != in.  Usable whenever the
  * stream's own geometry fits the output buffer (cfg_unusable decides, per
- * stream): a 320x240 stream's 153600 B output fits the 192000 B buffer, a
- * 1280x720 stream's does not and would be written straight past its end. */
+ * stream): since the buffer grew to 1843200 B it holds both a 320x240
+ * stream's 153600 B output and a 1280x720 stream's 1843200 B; before the
+ * growth only the former fit, and a 720p output would have been written
+ * straight past the buffer's end. */
 static void tweak_ours_bigout(MVDSTD_Config *c, const MVDSTD_Config *ours,
                               const MVDSTD_Config *mvd)
 {
@@ -1136,11 +1145,14 @@ static int process_nal(const u8 *data, u32 off, u32 len,
 	 * while MVD writes BGR565.  Both cosmetic: the verdict this program exists
 	 * to produce is the status histogram, not the picture.
 	 *
-	 * The copy length is the framebuffer's, not the live config's: when the
-	 * accepted variant's output is smaller than 240x400 (a 320x240 stream
-	 * writes 153600 of the 192000 B), the tail of the screen keeps whatever
-	 * outbuf and the framebuffer already held.  In-bounds either way --
-	 * outbuf is OUT_BYTES-sized -- and the geometry mapping is its own job. */
+	 * The copy is clamped to the framebuffer's own size (240x400 BGR8,
+	 * 288000 B), which is smaller than the output buffer: a 1280x720 output
+	 * is 1843200 B, so only its first 288000 B reach the screen -- the rest
+	 * of the picture is off the bottom of the panel.  For a smaller output
+	 * (a 320x240 stream writes 153600 B) the tail of the screen keeps
+	 * whatever outbuf and the framebuffer already held.  In-bounds either
+	 * way -- outbuf is OUT_BYTES-sized -- and the geometry mapping is its
+	 * own job. */
 	config->physaddr_outdata0 = osConvertVirtToPhys(outbuf);
 	flush_config(config);	/* the physaddr above is a fresh store */
 	rr = mvdstdRenderVideoFrame(config, true);
@@ -1162,7 +1174,14 @@ static int process_nal(const u8 *data, u32 off, u32 len,
 	 * fails the copy still happens -- a wrong picture on screen is worth less
 	 * than a missing status code in the log. */
 	svcInvalidateProcessDataCache(0, (u32)outbuf, (OUT_BYTES + 63) & ~63);
-	memcpy(gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL), outbuf, OUT_BYTES);
+	{
+		u16 fbw = 0, fbh = 0;
+		u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fbw, &fbh);
+		u32 nfb = (u32)fbw * fbh * 3u;	/* the top panel is BGR8 */
+		u32 n = OUT_BYTES < nfb ? OUT_BYTES : nfb;
+
+		memcpy(fb, outbuf, n);
+	}
 	return 0;
 }
 
