@@ -10,9 +10,15 @@ video reaches a 3DS at all (NOTES/14 §1.4.6):
    rolling intra refresh (§1.4.2). Every MVD example in the wild starts with an
    IDR, so nothing here is evidence either way.
 
-3. **How much of 720p does it actually hold?** The first two on-console runs
-   faulted inside `mvd` at 720p with 5 reference frames, so the reference count
-   and the resolution are both still open (§1.4.6).
+3. **How much of 720p does it actually hold?** Settled by run 9: **none — 720p
+   is unsupported in this MVD state.** The frame store is fixed at init at the
+   pristine 720×576 geometry (622,080 B/frame); `SetConfig` changes the geometry
+   MVD stores but not the store, so any frame larger than 622,080 B faults on
+   the first decoded frame. `H` (720p, refs=1) faulted identically to `M`
+   (refs=5) — the limit is per-frame, not ref-count-driven — and run 9's Luma
+   dump proves the signature directly (zero-fill of a 1,382,400 B frame through
+   NULL, `far=0`, `pc=0x0010f530`). Streams ≤ 720×576 decode fine (run 3's `L`
+   at 864×480, run 6's 24 frames at 320×240). See "Run 9: 720p is unsupported".
 
 4. **What configuration will MVD accept?** Settled by runs 5–8:
    `MVDSTD:SetConfig` accepts a config iff `out <= in` per dimension **and**
@@ -138,7 +144,23 @@ sequence number SKATER uses.
 | `L_864x480_ref5` | 1 | yes | 5 | 3.2 | **control** at the size the browser decodes (854x480 rounded up to mod16, 1620 MB) |
 | `M_s1_idr_lowbr` | 1 | yes | 5 | 3.1 | `A` at 600 kbit/s: same 720p shape, every NAL under 64 KB |
 
+*Post-run-9 status:* `H`..`M` are moot — every 720p fixture faults on the first
+decoded frame (per-frame ceiling, not refs), so there is no reference budget to
+sweep. `B`..`F` (the multi-slice / no-IDR design questions) are resolution-
+independent properties of MVD, so they stay answerable by re-encoding them at
+≤ 720×576 — `gen_pattern.py <WxH>` and x264 `--input-res` take any size, and
+`L`'s 864×480 already decodes (run 3). That is the natural follow-up once the
+pivot resolution is chosen (robot `dji_camera -r` at ≤ 720×576, or a transcode
+box): rebuild B..F at that size and ask MVD about slice count and missing IDR
+on a stream it can actually store.
+
 Reading the outcome:
+
+*(Run 9 settled the 720p branch of this tree: every 720p fixture faults on the
+first decoded frame regardless of refs, bitrate, or NAL size — the ceiling is
+the pristine 720x576 frame store, per-frame, not ref-count-driven. See "Run 9:
+720p is unsupported". The tree below is kept as the record of what each run
+was designed to decide.)*
 
 - no usable config accepted → the decoder's limits are still unmeasured: the
   histogram says what MVD does with no configuration, which is not a condition
@@ -578,6 +600,47 @@ Same fixture, fixed build (NOTES/14 §1.4.11):
   the pristine 720x576 store is structural; declare 720p unsupported in this
   MVD state and pivot (robot `dji_camera -r` root shell, or a transcode
   box). Then `I`..`K` (refs 2..4) + `M` map the exact budget.
+  *(Outcome: §"Run 9: 720p is unsupported" below — `H` faulted identically.)*
+
+## Run 9: 720p is unsupported (fixture H) — and the dump proves it
+
+Fixture `H` (720p, refs=1, 600 kbit/s), `cmd18.txt=0` (NOTES/14 §1.4.12).
+
+- The log is runs 7/8's down to the failure point: probe table identical
+  (13/15 accepted, refusals `mvd-own` `0x710e` + `ours+smallin` `0x710d`),
+  `ours+bigout` live with 0-word diff, IDR (now 30,413 B) buffered and
+  skipped ("skipped, not split" — the run-7 fix held), log ends line 91 at
+  "nal 5 t1 5186 B": the first P slice, with a live accepted 720p config.
+- **A Luma dump exists for the first time** (`crash_dump_00000001.dmp`,
+  792 B) — the runs 3/7/8 signature is now dump-proven, not inferred: data
+  abort in `mvd` (`0004013000004102`), `pc=0x0010f530`, `far=0`,
+  `dfsr=0x805`, `r0=0`, `r1=0x001517e0` = 1280*720*3/2 - 32. The faulting
+  instruction is a zero-fill loop storing to NULL (`subs r1, r1, #32` /
+  `stmiacs r0!, {r2,r3,ip,lr}`, all-zero registers) — MVD clearing a frame
+  buffer handed to it as NULL, counting down from exactly one 720p frame.
+  The stack carries H's own NAL sizes (IDR 30,413 / P slice 5,186) plus the
+  frame size 1,382,400 and chroma plane 230,400.
+- **refs=1 did not save it.** H's DPB is ~2.8 MB vs M's ~8.3 MB — a third —
+  and it faulted at the same instruction. The lazy-DPB-allocation theory
+  (run 8's candidate b) is dead; the limit is per-frame, not ref-count-driven.
+  `I`..`K` (refs 2..4) are not worth a run: there is no budget to map.
+- **The mechanism that remains (run 8's candidate a), with its why:** the
+  pristine store is 720x576 = 622,080 B/frame. `L` (864x480 = 414,720 px =
+  622,080 B/frame) fits it *exactly* — that is why run 3's `L` survived;
+  `G` fits trivially; 720p (1,382,400 B/frame = 2.22x) has nowhere to live.
+  SetConfig changes the geometry MVD stores (0-word diff) but not the store
+  (3dbrew: "the configuration doesn't seem to change at all while SKATER is
+  running video processing"); the IDR is buffered and never decoded, so the
+  first P slice is the first real frame fill — a 720p frame has no slot in a
+  store built for 720x576, the frame pointer comes back NULL, and the fill
+  faults at `far=0`.
+- **Verdict: 720p is unsupported in this MVD state.** The ceiling is the
+  pristine 720x576 frame store; no wire-level or harness lever resizes it
+  (`mvdstdInit` takes no geometry, SetConfig does not resize, no MVD command
+  does). Streams <= 720x576 decode fine (run 3's `L`, run 6's 24 frames).
+  The pivot is source-side picture size: a root shell on the robot to relaunch
+  `dji_camera -r width*height` at <= 720x576 (§1.4.5 — not reachable over the
+  wire), or a transcode on a companion box.
 
 ## What each status means
 
