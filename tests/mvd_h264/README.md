@@ -481,6 +481,27 @@ verdict for 864x480 or 720p streams, whose in==out output (829440 B,
 renders should return `0x17000` and land the picture. The picture is sideways
 — a 320x240 output blitted as 240x400 — which is cosmetic (see Caveats).
 
+## Run 6: video delivered
+
+Run 5's setup (`cmd18.txt=0`, `G` 320x240) with the runtime-usability harness.
+Everything came out as predicted (NOTES/14 §1.4.9):
+
+- Probe 1 found a usable config: `ours+bigout` "accepted and usable for a
+  320x240 stream", re-sent OK, and the post-SetConfig GetConfig diff shows
+  **0 words differ** — the live config is exactly what was sent. Probe 2
+  never ran.
+- The `0x710e` discriminator resolved: `mvd-own` (out0 == 0) refused
+  `0xD961710e`; `mvd-own+out0` — identical except `physaddr_outdata0` filled
+  — accepted. **MVD requires a non-zero output-buffer address**, and
+  `output_type 0x41001` is fine. The rule completes to: accepted ⟺ out == in
+  and out0 != 0.
+- **24 frames rendered, 0 failures, 0 skipped — verdict "decoded".** The
+  picture reaches the output buffer and the top screen, sideways (cosmetic).
+- Next: multi-slice (`B`), no-IDR (`C`..`F`) and the 720p budget (`H`..`M`)
+  are measurable now — but 864x480 and 720p need a bigger output buffer
+  first (their in==out output, 829440 B / 1843200 B, exceeds the 192000 B
+  buffer, so renders would be skipped).
+
 ## What each status means
 
 `0x17000` OK, `0x17001` PARAMSET (SPS/PPS accepted), `0x17002` BUSY (retried),
