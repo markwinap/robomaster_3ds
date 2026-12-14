@@ -355,10 +355,11 @@ static void tweak_mvd_own(MVDSTD_Config *c, const MVDSTD_Config *ours,
  * refused 0xD961710e.  Two fields there differ from everything else in the
  * table -- physaddr_outdata0 == 0 and output_type == 0x00041001 instead of
  * BGR565's 0x00040002 -- and one run cannot say which one MVD objected to.
- * This fills in only outdata0: accepted, the trigger was the missing output
- * buffer; refused 0xD961710e again, the trigger is the output type or
- * something else in the default.  Probe only at any stream size above 240x400:
- * a 720x576 output does not fit the output buffer. */
+ * This fills in only outdata0.  Run 6 settled it: accepted, so the trigger
+ * was the missing output buffer (out0 == 0), not the output type.  Probe-only
+ * anyway -- its input geometry (720x576) is not the stream's -- and the
+ * 720x576 output (829440 B) fits the output buffer since OUT_BYTES grew to
+ * 1843200 B. */
 static void tweak_mvd_out0(MVDSTD_Config *c, const MVDSTD_Config *ours,
                            const MVDSTD_Config *mvd)
 {
@@ -535,14 +536,19 @@ static void tweak_ours_smallin(MVDSTD_Config *c, const MVDSTD_Config *ours,
 }
 
 /* Does the *scale factor* matter?  Output equal to input, which is what the
- * devkitPro example does (its video is 240x400 and its output is 240x400) --
- * and what the cmd18.txt=0 run says MVD requires: every accepted variant had
- * out == in, every 0xD961710d refusal had out != in.  Usable whenever the
- * stream's own geometry fits the output buffer (cfg_unusable decides, per
+ * devkitPro example does (its video is 240x400 and its output is 240x400)
+ * and what the harness keeps as its usability policy.  Runs 5/6 read every
+ * accepted variant as out == in and every 0xD961710d refusal as out != in --
+ * an overfit: every out!=in variant in those runs had an output dimension
+ * *larger* than its input.  Runs 7/8 proved it at 720p: `ours` (in
+ * 1280x720, out 240x400, out <= in) was accepted, and the only geometric
+ * refusal in either run was `ours+smallin` (out height 400 > in height 240,
+ * 0xD961710d; `mvd-own`'s 0xD961710e is the out0 == 0 rule).  MVD's rule is
+ * out <= in per dimension.  Usable whenever the stream's own geometry fits
+ * the output buffer (cfg_unusable decides, per
  * stream): since the buffer grew to 1843200 B it holds both a 320x240
  * stream's 153600 B output and a 1280x720 stream's 1843200 B; before the
- * growth only the former fit, and a 720p output would have been written
- * straight past the buffer's end. */
+ * growth only the former fit. */
 static void tweak_ours_bigout(MVDSTD_Config *c, const MVDSTD_Config *ours,
                               const MVDSTD_Config *mvd)
 {
@@ -597,15 +603,17 @@ static void flush_config(const void *c)
 }
 
 /* Whether a variant may become the live config is decided per stream, at
- * runtime, by cfg_unusable() -- not by a flag in this table.  The
- * cmd18.txt=0 run settled the rule across 14 variants x 2 probe points with
- * zero exceptions: MVD accepts a config if and only if its output geometry
- * equals its input geometry.  Every accepted variant had in==out; every
- * 0xD961710d refusal had in!=out.  On top of MVD's rule the harness needs two
- * things of its own: the input must be the stream's real size (a config with
- * the wrong input geometry decodes into a frame store sized for different
- * dimensions -- run 4's crash), and the output has to fit the linear buffer
- * MVD DMAs it into, or the render writes past the end of it.
+ * runtime, by cfg_unusable() -- not by a flag in this table.  MVD's
+ * acceptance rule, as revised by runs 7/8: out <= in per dimension AND
+ * out0 != 0.  (Runs 5/6 read it as "out == in" -- overfit: every out!=in
+ * variant there had an output dimension *larger* than its input, and `ours`
+ * at 720p, out 240x400 <= in 1280x720, is accepted.)  On top of MVD's rule
+ * the harness needs two things of its own: the input must be the stream's
+ * real size (a config with the wrong input geometry decodes into a frame
+ * store sized for different dimensions -- run 4's crash), and the output has
+ * to fit the linear buffer MVD DMAs it into, or the render writes past the
+ * end of it.  The harness keeps out == in as its usability policy for
+ * comparability with runs 5/6; see cfg_unusable().
  *
  * `mvd_based` marks the variants that start from MVD's own state: if
  * GetConfig failed there is no such state, and trying them would just send
@@ -617,8 +625,11 @@ static const struct cfgvar {
 	              const MVDSTD_Config *mvd);
 } CFGVARS[] = {
 	/* the baseline: exactly what libctru builds -- in = the stream, out = the
-	 * framebuffer's 240x400.  Refused whenever the stream is not 240x400,
-	 * because that makes it an in!=out config; kept so the table has a
+	 * framebuffer's 240x400.  MVD accepts it whenever out <= in per dimension
+	 * (runs 7/8: in 1280x720, out 240x400, accepted) and refuses 0xD961710d
+	 * when an output dimension exceeds its input (a stream smaller than
+	 * 240x400 in either axis).  Never usable for a stream that is not
+	 * 240x400 -- the harness keeps out == in -- but kept so the table has a
 	 * reference point in the same run. */
 	{ "ours", 0, NULL },
 	/* the shape the devkitPro example sends and MVD accepts on hardware */
@@ -654,21 +665,26 @@ static u32 stream_w, stream_h;
 
 /* Why config `c` cannot be the live one for this stream, or NULL if it can.
  *
- * MVD's own rule, established by the cmd18.txt=0 run: out == in is necessary
- * -- all eleven in!=out variants were refused 0xD961710d at both probe
- * points, twenty-two of twenty-two -- and nearly sufficient: the one in==out
- * refusal was MVD's pristine default (out0 == 0, output_type 0x41001),
- * refused 0xD961710e for a non-geometric reason.  The harness adds two
- * requirements of its own: the input must be the stream's geometry (otherwise
- * MVD decodes into a frame store sized for different dimensions -- run 4's
- * crash was exactly that), and the BGR565 output must fit the linear buffer
- * it is DMA'd into, which holds OUT_BYTES. */
+ * MVD's own acceptance rule, as revised by runs 7/8: out <= in per dimension
+ * AND out0 != 0.  Runs 5/6 read it as "out == in"; that was overfit -- every
+ * out!=in variant in those runs had an output dimension *larger* than its
+ * input (at 320x240, out 240x400: 400 > 240), and runs 7/8's `ours` (in
+ * 1280x720, out 240x400, out <= in) was accepted.  0xD961710d fires when an
+ * output dimension exceeds its input, 0xD961710e when out0 == 0.
+ *
+ * The harness adds two requirements of its own on top: the input must be the
+ * stream's geometry (otherwise MVD decodes into a frame store sized for
+ * different dimensions -- run 4's crash was exactly that), and the BGR565
+ * output must fit the linear buffer it is DMA'd into, which holds OUT_BYTES.
+ * Keeping out == in as the usability policy is the harness's choice, not
+ * MVD's rule, and stays for comparability with runs 5/6 -- do not relax it
+ * mid-experiment. */
 static const char *cfg_unusable(const MVDSTD_Config *c)
 {
 	if (c->inwidth != stream_w || c->inheight != stream_h)
 		return "input geometry is not the stream's";
 	if (c->outwidth != c->inwidth || c->outheight != c->inheight)
-		return "output geometry != input geometry, which MVD refuses";
+		return "output geometry != input geometry (harness policy, not an MVD refusal)";
 	if ((u64)c->outwidth * c->outheight * 2u > (u64)OUT_BYTES)
 		return "output does not fit the output buffer";
 	return NULL;
@@ -1054,7 +1070,7 @@ static int process_nal(const u8 *data, u32 off, u32 len,
 	if (r == MVD_STATUS_INCOMPLETEPROCESSING && out.remaining_size) {
 		if (!consumed)
 			say("  !! 0 of %u B consumed: skipped, not split -- MVD "
-			   "faults on truncated slices (run 7's crash dump)\n",
+			   "faults on truncated slices (run 7 died there)\n",
 			   (unsigned)len);
 		else if (consumed < len) {
 			say("  feeding the %u B tail back, as documented\n",
@@ -1097,9 +1113,9 @@ static int process_nal(const u8 *data, u32 off, u32 len,
 	 * The old fallback -- cfg_ours whenever nothing usable was accepted -- is
 	 * precisely the config MVD refuses: mvdstdRenderVideoFrame() sends
 	 * SetConfig before it renders, so the fallback re-sent a config MVD had
-	 * already turned down (in != out -> 0xD961710d, 24 times in the
-	 * cmd18.txt=0 run) while MVD's own live config -- the last accepted probe
-	 * variant -- sat there rendering fine.  When no variant is usable for
+	 * already turned down (out 240x400 > in 320x240 -> 0xD961710d, 24 times
+	 * in the cmd18.txt=0 run) while MVD's own live config -- the last accepted
+	 * probe variant -- sat there rendering fine.  When no variant is usable for
 	 * this stream the render is skipped and counted: MVD's live config may
 	 * still decode, but its output either does not fit the output buffer or
 	 * is not the stream's geometry, and either way there is no picture worth

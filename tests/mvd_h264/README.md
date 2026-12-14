@@ -14,12 +14,15 @@ video reaches a 3DS at all (NOTES/14 §1.4.6):
    faulted inside `mvd` at 720p with 5 reference frames, so the reference count
    and the resolution are both still open (§1.4.6).
 
-4. **What configuration will MVD accept?** Settled by run 5:
-   `MVDSTD:SetConfig` refuses every config whose output geometry differs from
-   its input (`0xD961710d`, twenty-two of twenty-two attempts), and accepts
-   every in==out config except MVD's pristine default (`0xD961710e`). Run 3's
+4. **What configuration will MVD accept?** Settled by runs 5–8:
+   `MVDSTD:SetConfig` accepts a config iff `out <= in` per dimension **and**
+   `out0 != 0` — an output dimension larger than its input is refused
+   (`0xD961710d`), a zero output-buffer address is refused (`0xD961710e`).
+   Runs 5/6 read this as "out == in"; runs 7/8 showed that was overfit (every
+   out≠in variant there had an output dimension *larger* than its input —
+   `ours` at 720p, out 240×400 ≤ in 1280×720, is accepted). Run 3's
    `0xD9617109` everywhere was the harness's duplicate `0x00180000`, gone with
-   `cmd18.txt=0`. See "Run 5: the geometric rule".
+   `cmd18.txt=0`. See "Run 5: the geometric rule" and the Run 7/8 sections.
 
 All four are settled by feeding MVD synthetic streams with the S1's shape and
 reading its status codes. No robot, no network, no risk of actuating anything.
@@ -222,9 +225,10 @@ The probe logs MVD's own answer (`log_config`), the words we differ from it in
 
 | variant | what it changes |
 |---|---|
-| `ours` | libctru's config, unchanged. The known-to-fail reference point. |
+| `ours` | libctru's config, unchanged. The table's reference point: MVD accepts it whenever out <= in per dimension (runs 7/8, in 1280x720 / out 240x400) and refuses `0xD961710d` when an output dimension exceeds its input. |
 | `ours+ex` | the example's shape: input = output = 240x400 and `outdata1 = outdata0`. Probe only — its input size is the example's stream, not ours. |
-| `mvd-own` | MVD's own state, byte for byte. Probe only: its dimensions are not the stream's. |
+| `mvd-own` | MVD's own state, byte for byte. Probe only: its dimensions are not the stream's. Refused `0xD961710e` — the `out0 == 0` rule. |
+| `mvd-own+out0` | MVD's own state with only `physaddr_outdata0` filled in. The discriminator for `0xD961710e`: accepted in run 6, so the trigger is `out0 == 0`, not `output_type 0x41001`. |
 | `mvd-own+dims` | MVD's state with only the sizes and the output buffer replaced. |
 | `mvd+skater` | MVD's state plus SKATER's whole field list: H.264 input type, the crop block, `0xA8 = 1`, `0x104 = 1`, the override block, and 0 at `0x54`/`0x68`/`0xAC`/`0xD8`/`0x118`. The closest reachable copy of what a shipping title sends. |
 | `ours+out1` | `physaddr_outdata1 = physaddr_outdata0`, as the example passes. |
@@ -234,8 +238,8 @@ The probe logs MVD's own answer (`log_config`), the words we differ from it in
 | `ours+a8` | word `0xA8` = 1. SKATER hard-codes 1 there; 3dbrew's field table calls the word "Unknown, doesn't seem to have a visible affect on the output", which is about the picture rather than about acceptance. |
 | `ours+range` | word `0x08` = 1, SKATER's "H264 range". Documented as only affecting brightness, so a cheap negative control. |
 | `ours+skater` | SKATER's flags on top of *libctru's* zeroed config instead of MVD's state: separates "the flags are what is required" from "some other word of the fifty-seven is". |
-| `ours+smallin` | input forced to 320x240. Probe only: separates "the input geometry is refused" from "a field we left at zero". |
-| `ours+bigout` | output = input. Probe only: our output buffer is 240x400, so a 1280x720 output would be written past the end of it. |
+| `ours+smallin` | input forced to 320x240. In runs 7/8 it became the geometric discriminator: out 240x400 has height 400 > input height 240, the only `0xD961710d` among those runs' accepted shapes. |
+| `ours+bigout` | output = input. Usable whenever the stream's geometry fits the output buffer — since it grew to 1843200 B that covers 320x240 (run 6's live config) and 1280x720 (runs 7/8's live config); before the growth it was probe-only above 240x400. |
 
 The first accepted *usable* variant is re-sent last, so the live config is the one
 the NAL loop runs with; the others stay probe-only so their answers do not change
@@ -442,6 +446,10 @@ live config's and skips the fixture with an explanation instead.
 
 ## Run 5: the geometric rule
 
+*(Runs 7/8 revised the rule below — see the Run 7 and Run 8 sections. Run 5's
+"out == in" reading was an overfit: every out≠in variant there had an output
+dimension larger than its input.)*
+
 One fixture (`G` 320x240), one change from run 4: `cmd18.txt=0`, dropping the
 harness's post-init copy of MVD command `0x00180000` — libctru's
 `mvdstdInit()` already sends it in order (NOTES/14 §1.4.7, commit dfbf86f).
@@ -498,22 +506,90 @@ Everything came out as predicted (NOTES/14 §1.4.9):
   `0xD961710e`; `mvd-own+out0` — identical except `physaddr_outdata0` filled
   — accepted. **MVD requires a non-zero output-buffer address**, and
   `output_type 0x41001` is fine. The rule completes to: accepted ⟺ out == in
-  and out0 != 0.
+  and out0 != 0. *(Runs 7/8 revised "out == in" to "out <= in per dimension" —
+  see below; the out0 != 0 half stands.)*
 - **24 frames rendered, 0 failures, 0 skipped — verdict "decoded".** The
   picture reaches the output buffer and the top screen, sideways (cosmetic).
 - Next: multi-slice (`B`), no-IDR (`C`..`F`) and the 720p budget (`H`..`M`)
   are measurable now — but 864x480 and 720p need a bigger output buffer
   first (their in==out output, 829440 B / 1843200 B, exceeds the 192000 B
-  buffer, so renders would be skipped).
+  buffer, so renders would be skipped). *(The buffer grew to 1843200 B before
+  run 7 — commit `31d4533`.)*
+
+## Run 7: the chunked re-feed kills the service (fixture A, 720p)
+
+First 720p run since the buffer grew — and the first direct evidence that
+revises the "out == in" rule (NOTES/14 §1.4.10):
+
+- Probe table, 15 variants: **13 accepted**, including `ours` (in 1280x720,
+  out 240x400) — out != in, and accepted. The two refusals: `mvd-own`
+  (`0xD961710e`, the `out0 == 0` rule) and `ours+smallin` (input forced to
+  320x240, out 240x400 — output height 400 > input height 240,
+  `0xD961710d`). The rule is **out <= in per dimension**, not out == in;
+  runs 5/6's reading was overfit (every out!=in variant there had an output
+  dimension larger than its input). 3dbrew agrees: output width/height "must
+  be >=16, and must be <somewidth_statefield" — MVD tracks a geometry state
+  the output must stay under.
+- `ours+bigout` (in = out = 1280x720) accepted and usable -> live, re-sent
+  OK, post-SetConfig GetConfig diff **0 words**.
+- NALs 1-3 PARAMSET OK. NAL 4, the 72,540 B IDR: `0x17004` with
+  `remaining = 72540` — nothing consumed, buffered. The harness then re-fed it
+  in 65,536 B pieces ("retrying in 65536 B pieces") — a truncated slice — and
+  the log ends there: MVD faulted on the truncated input.
+- Fix (commit `1eb2c88`): the chunked re-feed is removed entirely. There is
+  no per-call input cap to find — the whole 72,540 B NAL came back
+  INCOMPLETEPROCESSING without faulting, exactly like the 22 KB IDR at
+  320x240 — so oversized NALs are refused exactly like small ones, and the
+  robot's own 12-15 KB slices were never the problem.
+
+## Run 8: the rule holds at 720p; the first P slice still faults (fixture A)
+
+Same fixture, fixed build (NOTES/14 §1.4.11):
+
+- Probe table identical to run 7: 13 of 15 accepted, the only refusals
+  `mvd-own` (`0x710e`) and `ours+smallin` (`0x710d`) — zero exceptions to
+  out <= in per dimension AND out0 != 0 across runs 5-8.
+- `ours+bigout` live (in = out = 1280x720, 0-word diff); the IDR is buffered
+  and skipped ("skipped, not split" — the run-7 fix held); the log ends line
+  91 at "nal 5 t1 12508 B": the crash is inside `ProcessVideoFrame` on the
+  first P slice, **with a live 720p config in place**.
+- Crash signature identical to runs 3/4 (no new Luma dump exists — the SD's
+  `crash_dump_00000000.dmp` is 668 B, dated Dec 3): data abort inside the
+  `mvd` service, `far = 0`, `r1 = 1280*720*3/2 - 32` — a memset-style fill
+  of one 720p YUV420 frame (1,382,400 B minus 32) through NULL.
+- Two candidate mechanisms, both rooted in the `mvd` process:
+  (a) the frame store is fixed at init at the pristine 720x576 geometry
+  (622,080 B/frame) and SetConfig stores but never resizes it — 3dbrew: "the
+  configuration doesn't seem to change at all while SKATER is running video
+  processing"; a 720p frame (1,382,400 B) overruns it. (b) lazy DPB
+  allocation failure: refs = 5 -> 6 x 1,382,400 B = 8.3 MB allocated at the
+  first P slice that needs a reference; the allocation fails and the frame
+  fill goes through NULL. The fill-through-NULL signature leans toward (b).
+- Pixel-count correlation: `G` 320x240 (76,800 px) and `L` 864x480 (414,720
+  px — exactly 720x576's pixel count) both survived the same IDR->P sequence
+  in run 3 (`L`'s P slice returned FRAMEREADY); 720p (921,600 px) faulted in
+  every state tried — pristine default (runs 3/4, incl. `M` at 600 kbit/s),
+  accepted 720p config (run 8), chunked (run 7).
+- Run 9: fixture `H` (720p, refs = 1, 314,020 B, 600 kbit/s) — the clean
+  discriminator against `M` (720p, refs = 5, same geometry and bitrate): the
+  DPB shrinks 6 x 1,382,400 -> 2 x 1,382,400 B. Survives -> the crash is
+  DPB-size-driven (the ref budget matters; the robot's ref count is unknown,
+  so a transcode is likely needed anyway). Same crash -> per-frame size vs
+  the pristine 720x576 store is structural; declare 720p unsupported in this
+  MVD state and pivot (robot `dji_camera -r` root shell, or a transcode
+  box). Then `I`..`K` (refs 2..4) + `M` map the exact budget.
 
 ## What each status means
 
 `0x17000` OK, `0x17001` PARAMSET (SPS/PPS accepted), `0x17002` BUSY (retried),
 `0x17003` FRAMEREADY, `0x17004` INCOMPLETEPROCESSING, `0x17007` NALUPROCFLAG.
 
-On the SetConfig side, run 5 established: `0xD961710D` = output geometry !=
-input geometry; `0xD961710E` = MVD's pristine default refused (in==out, but
-`out0 == 0` and undocumented `output_type 0x00041001`); `0xD9617109` = the
+On the SetConfig side, runs 5-8 established: `0xD961710D` = an output
+dimension larger than its input (runs 5/6 saw every out!=in variant as out >
+in, because at 320x240 the only output tried was 240x400; runs 7/8's `ours`
+at 720p, out 240x400 <= in 1280x720, is accepted); `0xD961710E` =
+`out0 == 0` (run 6 isolated it from `output_type 0x41001`: MVD's pristine
+default with only `physaddr_outdata0` filled is accepted); `0xD9617109` = the
 duplicate-`0x00180000` state, gone with `cmd18.txt=0`. All three are MVD's
 module-92 codes under 3dbrew's layout (desc bits 0–9, module bits 10–17,
 summary bits 21–26); only `0xD961710F` ("Invalid configuration") is documented.
