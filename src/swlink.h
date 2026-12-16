@@ -92,6 +92,15 @@ typedef struct {
 
     /* counters + decoded telemetry */
     int n_tx, n_rx, n_stream, n_frames, n_data;
+
+    /* Video sink: called per type-2 stream packet on OUR link with the H.264
+     * payload (body + 12, past the 12-byte reliable-style prefix, NOTES/14
+     * §1.4).  NULL = drain and drop, the pre-video default.  The robot only
+     * streams on links we manage, and this app manages one link, so the
+     * link_id check in pump_rx is what keeps a second stream out. */
+    void (*video_sink)(const uint8_t *body, int len, void *ctx);
+    void *video_ctx;
+    int n_video_bytes;   /* payload bytes handed to the sink */
     float f[SWTEL_FLOATS];
     float fmin[SWTEL_FLOATS], fmax[SWTEL_FLOATS];
     gimbal_pos_t gimbal;      /* last 11-byte 48/08 push, decoded */

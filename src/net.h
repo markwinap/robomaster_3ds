@@ -48,4 +48,19 @@ int rm3ds_udp_recv(uint8_t *buf, int cap);
 /* Link status for the HUD. */
 int rm3ds_udp_connected(void);
 
+/* --- proxy-box video receive path -----------------------------------------
+ * The 3DS only listens here; the companion box pushes transcoded Annex-B
+ * datagrams to 3DS_IP:port.  No IP configuration on the 3DS: the box knows
+ * where to send.  A second, receive-only socket beside the control socket. */
+#define RM3DS_VIDEO_PORT 41621 /* proxy box -> 3DS; the proxy CLI sends here */
+
+/* Binds a receive-only UDP socket to local_port (pass RM3DS_VIDEO_PORT).
+ * Returns 0 on success. */
+int rm3ds_video_open(int local_port);
+void rm3ds_video_close(void);
+
+/* Non-blocking receive from the video socket.  Payload length, 0 when
+ * nothing is waiting, -1 on error. */
+int rm3ds_video_recv(uint8_t *buf, int cap);
+
 #endif /* RM3DS_NET_H */

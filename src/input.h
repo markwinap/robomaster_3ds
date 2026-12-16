@@ -43,7 +43,14 @@ typedef enum {
     ACT_YAW_RIGHT,   /* chassis yaw, clockwise          (stick ch6 positive) */
     ACT_PITCH_UP,    /* gimbal pitch up                 (stick ch4 positive) */
     ACT_PITCH_DOWN,  /* gimbal pitch down               (stick ch4 negative) */
-    ACT_FIRE,        /* stock path: bit 85 of the stick frame (NOTES/14 §1.9) */
+    /* Two firings, because the two paths carry two different ones and the
+     * player asked for both to be mappable.  Gel (type 0) is the verified
+     * trigger: stick-frame bit 85 on the stock path (NOTES/14 §1.9, causal),
+     * 3f/51 type 0 on the bridge.  IR (type 1) is the laser blaster: bridge
+     * 3f/51 type 1 only — the stock path relays no 3f cmdset (falsified), so
+     * on stock this action has no wire effect and is documented as such. */
+    ACT_FIRE_GEL,    /* gel beads */
+    ACT_FIRE_IR,     /* laser / IR blaster */
     ACT_ESTOP,       /* hold: every channel centred */
     ACT_SLOW,        /* hold: speed scaled down */
     ACT_CONNECT,     /* connect / disconnect the live link */
@@ -58,7 +65,8 @@ typedef enum {
 
 /* One primary and one secondary button per action.  The secondary exists so a
  * binding can be added without taking a button away from something else — the
- * 3DS has 14 mappable buttons and 14 actions. */
+ * 3DS has 14 mappable buttons and 15 actions, so the defaults leave one button
+ * (Y) and the two touch-only actions unbound. */
 typedef struct {
     btn_t b[2];
 } keybind_t;
@@ -85,13 +93,13 @@ const char *key_act_name(act_t a);
 int key_act_from_name(const char *name);   /* -1 if unknown */
 
 /* Defaults.  With no C stick the D-pad takes the nub's four axes, because it is
- * otherwise unused; with one, it stays free.  Fire defaults to ZR: it is the
- * only actuator on this transport besides the drivetrain, it is a trigger under
- * a finger that is not steering, and it needs a deliberate press (NOTES/14
- * §1.9 verified bit 85 fires the gel blaster).  The session keys keep the
- * letters this build shipped with before mapping existed -- START connect,
- * SELECT address, B transport, L slow, A estop -- so muscle memory survives the
- * change. */
+ * otherwise unused; with one, it stays free.  Gel fires on ZR: it is the
+ * verified trigger on this transport, a trigger under a finger that is not
+ * steering, and it needs a deliberate press (NOTES/14 §1.9 verified bit 85
+ * fires the gel blaster).  IR (the laser) takes R, the key the fixed handler
+ * used before it became mappable.  The session keys keep the letters this
+ * build shipped with before mapping existed -- START connect, SELECT address,
+ * B transport, L slow, A estop -- so muscle memory survives the change. */
 void keymap_default(keymap_t *m, int has_cstick);
 
 /* Set one slot; BTN_NONE unbinds. Returns 0 on success, -1 on bad args. */
@@ -133,10 +141,11 @@ int aim_from_touch(int tx, int ty, const aim_pad_t *pad, float *yaw, float *pitc
 
 /* ---- the on-console mapping screen (hit testing only; drawing is main.c) ---- */
 #define SETUP_ROW_Y0 46
-/* 14 actions x 12 px must leave the footer (buttons + status line) on the
- * 240 px screen: 46 + 14*12 = 214, footer runs to ~229, status at ~230.
- * The row text is ~10 px at 0.40 scale, so 12 px of pitch still reads. */
-#define SETUP_ROW_H  12
+/* 15 actions x 11 px must leave the footer (buttons + status line) on the
+ * 240 px screen: 46 + 15*11 = 211, footer keys run to ~225, status at ~226.
+ * The row text is ~10 px at 0.40 scale, so 11 px of pitch still reads — it is
+ * one px tighter than before, which is what the gel/IR split costs. */
+#define SETUP_ROW_H  11
 typedef enum { SK_NONE = 0, SK_SAVE, SK_RESET, SK_CSTICK, SK_EXIT } setup_key_t;
 
 /* Row index for a touch, or -1 if the touch is not on a row. */

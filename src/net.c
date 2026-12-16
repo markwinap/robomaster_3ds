@@ -31,6 +31,7 @@ int rm3ds_net_init(void) {
 
 void rm3ds_net_exit(void) {
     rm3ds_udp_close();
+    rm3ds_video_close();
     if (soc_buffer) {
         socExit();
         free(soc_buffer);
@@ -87,3 +88,41 @@ int rm3ds_udp_recv(uint8_t *buf, int cap) {
 }
 
 int rm3ds_udp_connected(void) { return link_up && sock >= 0; }
+
+/* --- proxy-box video receive socket ---------------------------------------
+ * Receive-only: the box pushes to us, we never send on it.  Lives beside the
+ * control socket inside the same socInit buffer. */
+static int vsock = -1;
+
+int rm3ds_video_open(int local_port) {
+    rm3ds_video_close();
+    vsock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (vsock < 0) return -1;
+
+    struct sockaddr_in me;
+    memset(&me, 0, sizeof(me));
+    me.sin_family = AF_INET;
+    me.sin_addr.s_addr = INADDR_ANY;
+    me.sin_port = htons((unsigned short)local_port);
+    if (bind(vsock, (struct sockaddr *)&me, sizeof(me)) < 0) {
+        closesocket(vsock);
+        vsock = -1;
+        return -1;
+    }
+    int fl = fcntl(vsock, F_GETFL, 0);
+    fcntl(vsock, F_SETFL, fl | O_NONBLOCK);
+    return 0;
+}
+
+void rm3ds_video_close(void) {
+    if (vsock >= 0) {
+        closesocket(vsock);
+        vsock = -1;
+    }
+}
+
+int rm3ds_video_recv(uint8_t *buf, int cap) {
+    if (vsock < 0) return -1;
+    int n = recvfrom(vsock, buf, (size_t)cap, 0, NULL, NULL);
+    return n;
+}

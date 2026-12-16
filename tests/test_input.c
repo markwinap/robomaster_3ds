@@ -35,7 +35,10 @@ static void test_defaults(void)
     CHECK(keymap_get(&m, ACT_YAW_LEFT, 0) == BTN_NONE);
     CHECK(keymap_get(&m, ACT_YAW_RIGHT, 0) == BTN_NONE);
     CHECK(keymap_get(&m, ACT_PITCH_UP, 0) == BTN_NONE);
-    CHECK(keymap_get(&m, ACT_FIRE, 0) == BTN_ZR);
+    /* gel keeps the verified trigger default (ZR = stick bit 85); the IR laser
+     * takes R, the key the fixed handler used before the split */
+    CHECK(keymap_get(&m, ACT_FIRE_GEL, 0) == BTN_ZR);
+    CHECK(keymap_get(&m, ACT_FIRE_IR, 0) == BTN_R);
     CHECK(keymap_get(&m, ACT_ESTOP, 0) == BTN_A);
     CHECK(keymap_get(&m, ACT_SLOW, 0) == BTN_L);
     CHECK(keymap_get(&m, ACT_CONNECT, 0) == BTN_START);
@@ -52,7 +55,8 @@ static void test_defaults(void)
     CHECK(keymap_get(&m, ACT_PITCH_UP, 0) == BTN_DUP);
     CHECK(keymap_get(&m, ACT_PITCH_DOWN, 0) == BTN_DDOWN);
     /* and the rest of the map is unchanged by that choice */
-    CHECK(keymap_get(&m, ACT_FIRE, 0) == BTN_ZR);
+    CHECK(keymap_get(&m, ACT_FIRE_GEL, 0) == BTN_ZR);
+    CHECK(keymap_get(&m, ACT_FIRE_IR, 0) == BTN_R);
     CHECK(keymap_get(&m, ACT_CONNECT, 0) == BTN_START);
     CHECK(keymap_get(&m, ACT_TELEMETRY, 0) == BTN_X);
 
@@ -74,26 +78,26 @@ static void test_binding(void)
     keymap_t m;
 
     keymap_default(&m, 1);
-    CHECK(keymap_bind(&m, ACT_FIRE, 1, BTN_A) == 0);
-    CHECK(keymap_get(&m, ACT_FIRE, 1) == BTN_A);
+    CHECK(keymap_bind(&m, ACT_FIRE_GEL, 1, BTN_A) == 0);
+    CHECK(keymap_get(&m, ACT_FIRE_GEL, 1) == BTN_A);
 
     /* A button cannot serve two actions: binding A to yaw_left has to take it
      * away from whatever already owns it (estop by default, and the secondary
      * slot we just set), not leave both live. */
     CHECK(keymap_bind(&m, ACT_YAW_LEFT, 0, BTN_A) == 0);
     CHECK(keymap_get(&m, ACT_YAW_LEFT, 0) == BTN_A);
-    CHECK(keymap_get(&m, ACT_FIRE, 1) == BTN_NONE);
+    CHECK(keymap_get(&m, ACT_FIRE_GEL, 1) == BTN_NONE);
     CHECK(keymap_get(&m, ACT_ESTOP, 0) != BTN_A);
     CHECK(keymap_get(&m, ACT_ESTOP, 0) == BTN_NONE);
 
     /* Unbinding, and bad arguments. */
     CHECK(keymap_bind(&m, ACT_YAW_LEFT, 0, BTN_NONE) == 0);
     CHECK(keymap_get(&m, ACT_YAW_LEFT, 0) == BTN_NONE);
-    CHECK(keymap_bind(&m, ACT_FIRE, 2, BTN_A) == -1);
+    CHECK(keymap_bind(&m, ACT_FIRE_GEL, 2, BTN_A) == -1);
     CHECK(keymap_bind(&m, N_ACT, 0, BTN_A) == -1);
-    CHECK(keymap_bind(&m, ACT_FIRE, 0, N_BTN) == -1);
-    CHECK(keymap_bind(NULL, ACT_FIRE, 0, BTN_A) == -1);
-    CHECK(keymap_get(NULL, ACT_FIRE, 0) == BTN_NONE);
+    CHECK(keymap_bind(&m, ACT_FIRE_GEL, 0, N_BTN) == -1);
+    CHECK(keymap_bind(NULL, ACT_FIRE_GEL, 0, BTN_A) == -1);
+    CHECK(keymap_get(NULL, ACT_FIRE_GEL, 0) == BTN_NONE);
 }
 
 /* ----------------------------------------------------------- save file -- */
@@ -106,7 +110,7 @@ static void test_save_file(void)
     int n;
 
     keymap_default(&m, 0);
-    keymap_bind(&m, ACT_FIRE, 1, BTN_L);
+    keymap_bind(&m, ACT_FIRE_GEL, 1, BTN_L);
     n = keymap_format(&m, buf, sizeof(buf));
     CHECK(n > 0);
     CHECK((int)strlen(buf) == n);
@@ -124,10 +128,10 @@ static void test_save_file(void)
     CHECK(keymap_parse(&back,
                        "# my map\r\n"
                        "\n"
-                       "   fire = zl   \n"
+                       "   fire_gel = zl   \n"
                        "yaw_left = left a\n"
                        "yaw_right = right b\n", err, sizeof(err)) == 0);
-    CHECK(keymap_get(&back, ACT_FIRE, 0) == BTN_ZL);
+    CHECK(keymap_get(&back, ACT_FIRE_GEL, 0) == BTN_ZL);
     CHECK(keymap_get(&back, ACT_YAW_LEFT, 0) == BTN_DLEFT);
     CHECK(keymap_get(&back, ACT_YAW_LEFT, 1) == BTN_A);
     CHECK(keymap_get(&back, ACT_YAW_RIGHT, 0) == BTN_DRIGHT);
@@ -135,21 +139,27 @@ static void test_save_file(void)
     /* Typos are reported, not swallowed: a silently dead binding is the worst
      * outcome on a console with no keyboard. */
     keymap_default(&back, 1);
-    CHECK(keymap_parse(&back, "fire = q\n", err, sizeof(err)) == 1);
+    CHECK(keymap_parse(&back, "fire_gel = q\n", err, sizeof(err)) == 1);
     CHECK(strstr(err, "q") != NULL);
     CHECK(keymap_parse(&back, "flame = a\n", err, sizeof(err)) == 1);
     CHECK(strstr(err, "flame") != NULL);
-    CHECK(keymap_parse(&back, "fire a\n", err, sizeof(err)) == 1);
-    CHECK(keymap_parse(&back, "fire = a\nbogus\n", err, sizeof(err)) == 1);
+    CHECK(keymap_parse(&back, "fire_gel a\n", err, sizeof(err)) == 1);
+    CHECK(keymap_parse(&back, "fire_gel = a\nbogus\n", err, sizeof(err)) == 1);
+
+    /* The pre-split "fire" name is gone: an old save file reports it rather
+     * than silently keeping a dead action. */
+    keymap_default(&back, 1);
+    CHECK(keymap_parse(&back, "fire = zr\n", err, sizeof(err)) == 1);
+    CHECK(strstr(err, "fire") != NULL);
 
     /* "none" is a word, not an unknown button. */
     keymap_default(&back, 1);
-    CHECK(keymap_parse(&back, "fire = none\n", err, sizeof(err)) == 0);
-    CHECK(keymap_get(&back, ACT_FIRE, 0) == BTN_NONE);
+    CHECK(keymap_parse(&back, "fire_gel = none\n", err, sizeof(err)) == 0);
+    CHECK(keymap_get(&back, ACT_FIRE_GEL, 0) == BTN_NONE);
 
     /* A buffer that is too small fails instead of writing half a file. */
     CHECK(keymap_format(&m, buf, 8) == -1);
-    CHECK(keymap_parse(NULL, "fire = a", NULL, 0) == -1);
+    CHECK(keymap_parse(NULL, "fire_gel = a", NULL, 0) == -1);
 }
 
 /* -------------------------------------------------------- touch aim ----- */

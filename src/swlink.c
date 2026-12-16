@@ -436,6 +436,13 @@ void swlink_pump_rx(swlink_t *l) {
             if (w.link_id == l->link_id) {
                 l->rx_stream = w.seq_field;
                 l->have_rx_stream = 1;
+                /* H.264 after the 12-byte reliable-style prefix: hand it to
+                 * the sink when video is wanted; the drain happens either
+                 * way, which is what keeps the flow-control honest. */
+                if (l->video_sink && w.body && w.body_len > 12) {
+                    l->video_sink(w.body + 12, w.body_len - 12, l->video_ctx);
+                    l->n_video_bytes += w.body_len - 12;
+                }
             }
             l->n_stream++;
             continue;

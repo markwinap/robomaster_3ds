@@ -17,7 +17,7 @@ static const char *const btn_names[N_BTN] = {
 static const char *const act_names[N_ACT] = {
     "yaw_left", "yaw_right",
     "pitch_up", "pitch_down",
-    "fire", "estop", "slow",
+    "fire_gel", "fire_ir", "estop", "slow",
     "connect", "find", "ip_next", "ip_set", "link", "setup", "telemetry",
 };
 
@@ -84,7 +84,11 @@ void keymap_default(keymap_t *m, int has_cstick)
         m->bind[ACT_PITCH_DOWN].b[0] = BTN_DDOWN;
     }
 
-    m->bind[ACT_FIRE].b[0] = BTN_ZR;
+    /* Gel keeps the old fire default (ZR, the verified bit-85 trigger); the IR
+     * laser takes R, which was a fixed handler before the split made it a
+     * binding.  On the stock path IR has no wire effect — see input.h. */
+    m->bind[ACT_FIRE_GEL].b[0] = BTN_ZR;
+    m->bind[ACT_FIRE_IR].b[0] = BTN_R;
     m->bind[ACT_ESTOP].b[0] = BTN_A;
     m->bind[ACT_SLOW].b[0] = BTN_L;
     m->bind[ACT_CONNECT].b[0] = BTN_START;

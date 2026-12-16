@@ -46,6 +46,8 @@
 #include "swv2.h"
 #include "input.h"
 #include "discovery.h"
+#include "mvdvideo.h"
+#include "streambuf.h"
 #include "duml/addressing.h"
 #include "duml/commands.h"
 
@@ -99,6 +101,25 @@ static int ip_is_manual;        /* target came from the keypad, not a preset */
 static int has_cstick;          /* nub present and readable */
 static int irrst_up;            /* irrst is initialised, so it must be exited */
 static int telemetry_shown = 1; /* top-screen readouts, persisted in settings.txt */
+
+/* The video scenario, chosen on the startup screen and persisted in
+ * settings.txt:
+ *
+ *   robot — decode the stock 10607 stream directly.  The SPS pixel-budget
+ *           gate in mvdvideo refuses anything over 864x480 before MVD is
+ *           touched (run 9: the frame store is fixed at 720x576 at init, a
+ *           720p picture faults the service and takes the app with it), so
+ *           the robot has to be lowered to <= 864x480 for a picture.
+ *   proxy — a companion box transcodes the robot's 720p stream (ffmpeg) and
+ *           pushes Annex-B datagrams to the 3DS on UDP 41621; the 3DS only
+ *           listens.  See dji_robomaster_re/tools/ for the proxy CLI. */
+#define VIDEO_ROBOT 0
+#define VIDEO_PROXY 1
+static int video_mode = VIDEO_ROBOT;
+static int video_menu_open = 1; /* the choice screen, shown at every start */
+static int video_started;       /* mvdvideo_init succeeded */
+static streambuf_t vsb;         /* Annex-B reassembler, both scenarios */
+static uint8_t vsb_buf[256 * 1024];
 static aim_pad_t aim_pad;
 static char note[96];           /* one-line feedback: map saved, load errors */
 
@@ -232,7 +253,8 @@ static void keymap_save(void) {
 /* The non-button preferences.  Plain text, one `key = value` per line, so a
  * preference can be set from a PC exactly like the map and the IP file:
  *
- *   telemetry = on|off
+ *   telemetry  = on|off
+ *   video_mode = robot|proxy   (the startup screen's choice)
  *
  * A missing file or an unknown value keeps the compiled default (shown); only
  * a parseable line overrides it, so a typo cannot hide the HUD by accident. */
@@ -272,6 +294,11 @@ static void settings_load(void)
                     telemetry_shown = 0;
                 else if (strcmp(v, "on") == 0 || strcmp(v, "1") == 0)
                     telemetry_shown = 1;
+            } else if (*k != '#' && strcmp(k, "video_mode") == 0) {
+                if (strcmp(v, "proxy") == 0 || strcmp(v, "box") == 0)
+                    video_mode = VIDEO_PROXY;
+                else if (strcmp(v, "robot") == 0 || strcmp(v, "stock") == 0)
+                    video_mode = VIDEO_ROBOT;
             }
         }
         if (!nl)
@@ -290,6 +317,7 @@ static void settings_save(void)
     }
     fprintf(f, "# robomaster_3ds settings -- edit on a PC if you like.\n");
     fprintf(f, "telemetry = %s\n", telemetry_shown ? "on" : "off");
+    fprintf(f, "video_mode = %s\n", video_mode == VIDEO_PROXY ? "proxy" : "robot");
     fclose(f);
 }
 
@@ -590,10 +618,11 @@ static void render_bottom(u32 held, int aiming, float yaw, float pitch) {
     draw_text(4, 17, 0.40f, aiming ? good : dim, "aim: %s   yaw %+5.2f pitch %+5.2f",
               aiming ? "TOUCH" : (has_cstick ? "nub" : "buttons"),
               (double)yaw, (double)pitch);
-    draw_text(4, 30, 0.40f, dim, "slow %s  estop %s  fire %s  find %s",
+    draw_text(4, 30, 0.40f, dim, "slow %s  estop %s  gel %s  ir %s  find %s",
               key_btn_name(keymap_get(&kmap, ACT_SLOW, 0)),
               key_btn_name(keymap_get(&kmap, ACT_ESTOP, 0)),
-              key_btn_name(keymap_get(&kmap, ACT_FIRE, 0)),
+              key_btn_name(keymap_get(&kmap, ACT_FIRE_GEL, 0)),
+              key_btn_name(keymap_get(&kmap, ACT_FIRE_IR, 0)),
               key_btn_name(keymap_get(&kmap, ACT_FIND, 0)));
 
     /* rings and crosshair first, then the pointer on top */
@@ -615,6 +644,15 @@ static void render_bottom(u32 held, int aiming, float yaw, float pitch) {
     float fy = aim_pad.cy + aim_pad.saturate + 6; /* below the ring */
     draw_text(4, fy, 0.40f, dim, "%s  %s",
               connected ? "connected" : "not connected", note);
+    /* Video state on its own line (fy+26) so a stalled stream is visible at a
+     * glance without colliding with the note line (fy) or SLOW/E-STOP (fy+13). */
+    if (video_started) {
+        char vstat[96];
+        mvdvideo_status(vstat, sizeof vstat);
+        u32 vcol = mvdvideo_state() == MV_VID_LIVE ? good :
+                   mvdvideo_state() == MV_VID_UNSUPPORTED ? bad : dim;
+        draw_text(4, fy + 26, 0.40f, vcol, "%s", vstat);
+    }
     if (act_held(held, ACT_SLOW)) draw_text(4, fy + 13, 0.40f, hot, "SLOW MODE");
     if (act_held(held, ACT_ESTOP)) draw_text(120, fy + 13, 0.40f, bad, "E-STOP");
     if ((use_stock && swl.state == SW_FAILSAFE) || sess.state == ST_FAILSAFE)
@@ -696,6 +734,77 @@ static void render_ip_entry(void) {
     draw_text(4, 178, 0.40f, dim,
               "saved to SD as robot_ip.txt; find action re-discovers");
     draw_text(4, 191, 0.40f, dim, "AP mode is always 192.168.2.1 (AP preset)");
+    draw_text(4, 216, 0.40f, dim, "%s", note);
+}
+
+/* ---- video pipeline ------------------------------------------------------
+ * Both scenarios end in the same place: streambuf reassembles Annex-B into
+ * whole NALs, mvdvideo feeds MVD behind the pixel-budget gate.  They differ
+ * only in where the bytes come from -- the stock link's type-2 payloads, or
+ * the proxy box's datagrams on RM3DS_VIDEO_PORT. */
+
+static void video_nal_sink(const uint8_t *nal, size_t len, void *ctx) {
+    (void)ctx;
+    mvdvideo_feed(nal, len);
+}
+
+static void video_chunk_sink(const uint8_t *body, int len, void *ctx) {
+    (void)ctx;
+    streambuf_feed(&vsb, body, (size_t)len);
+}
+
+/* Bring the decoder up for the chosen scenario.  Called when the startup
+ * menu is answered; safe to call again (it tears the old pipeline down). */
+static void video_apply(void) {
+    streambuf_reset(&vsb);
+    if (video_started) {
+        mvdvideo_exit();
+        video_started = 0;
+    }
+    swl.video_sink = NULL;
+    if (mvdvideo_init() != 0) {
+        snprintf(note, sizeof note, "video: %s", mvdvideo_err());
+        return;
+    }
+    video_started = 1;
+    streambuf_init(&vsb, vsb_buf, sizeof vsb_buf, video_nal_sink, NULL);
+    if (video_mode == VIDEO_ROBOT) {
+        swl.video_sink = video_chunk_sink; /* stock type-2 payloads */
+        snprintf(note, sizeof note, "video: robot stream (SPS must be <= %u px)",
+                 (unsigned)MVDVIDEO_PIXEL_BUDGET);
+    } else {
+        if (rm3ds_video_open(RM3DS_VIDEO_PORT) != 0) {
+            snprintf(note, sizeof note, "video: listen bind failed (port %d)",
+                     RM3DS_VIDEO_PORT);
+            return;
+        }
+        snprintf(note, sizeof note, "video: proxy box, listening on UDP %d",
+                 RM3DS_VIDEO_PORT);
+    }
+}
+
+/* The startup video-scenario choice, shown at every start: tap one side, or
+ * START to keep the highlighted (last saved) choice. */
+static void render_video_menu(void) {
+    u32 white = C2D_Color32(230, 230, 230, 255);
+    u32 dim = C2D_Color32(140, 140, 140, 255);
+    u32 hot = C2D_Color32(120, 200, 255, 255);
+    u32 key = C2D_Color32(38, 44, 62, 255);
+    u32 sel = C2D_Color32(28, 62, 38, 255);
+
+    draw_text(4, 2, 0.42f, hot, "Video: how should the 3DS get it?");
+    C2D_DrawRectSolid(6, 18, 0.0f, 150, 58,
+                      video_mode == VIDEO_ROBOT ? sel : key);
+    draw_text(12, 22, 0.42f, white, "ROBOT RES");
+    draw_text(12, 38, 0.36f, dim, "decode the stock stream");
+    draw_text(12, 50, 0.36f, dim, "robot needs <= 864x480");
+    C2D_DrawRectSolid(164, 18, 0.0f, 150, 58,
+                      video_mode == VIDEO_PROXY ? sel : key);
+    draw_text(170, 22, 0.42f, white, "PROXY BOX");
+    draw_text(170, 38, 0.36f, dim, "box transcodes + pushes");
+    draw_text(170, 50, 0.36f, dim, "to UDP 41621");
+    draw_text(4, 84, 0.38f, dim, "tap one to choose - saved to settings.txt");
+    draw_text(4, 97, 0.38f, dim, "START keeps the highlighted choice");
     draw_text(4, 216, 0.40f, dim, "%s", note);
 }
 
@@ -805,7 +914,25 @@ int main(void) {
 
         /* ---- the mapping screen takes the input while it is open ---- */
         int consumed = 0;
-        if (ip_open) {
+        if (video_menu_open) {
+            /* The startup video-scenario choice is modal too: nothing drives
+             * until it is answered.  Tap a side to choose, START keeps the
+             * highlighted (last saved) one. */
+            if (tap) {
+                if (tp.py >= 18 && tp.py <= 76 && tp.px < 320) {
+                    video_mode = tp.px < 160 ? VIDEO_ROBOT : VIDEO_PROXY;
+                    settings_save();
+                    video_apply();
+                    video_menu_open = 0;
+                    consumed = 1;
+                }
+            } else if (pressed & KEY_START) {
+                settings_save();
+                video_apply();
+                video_menu_open = 0;
+                consumed = 1;
+            }
+        } else if (ip_open) {
             /* The keypad screen is modal: taps edit the buffer, buttons do
              * nothing until OK or CANCEL closes it. */
             if (tap) {
@@ -957,8 +1084,11 @@ int main(void) {
          * app aims by rotating the chassis (ch6), see NOTES/14 §1.9. */
         circlePosition pad = { 0, 0 };
         hidCircleRead(&pad);
-        float fwd = -stick_norm(pad.dy);    /* pad up = forward */
-        float strafe = -stick_norm(pad.dx); /* pad left = strafe left */
+        /* HID convention (3dbrew): the circle pad's dy is POSITIVE when the pad
+         * is pushed up — the opposite of screen coordinates.  The old sign here
+         * made up = backward, which is what the player reported inverted. */
+        float fwd = stick_norm(pad.dy);     /* pad up = forward */
+        float strafe = -stick_norm(pad.dx); /* pad left = strafe left (dx + = right) */
         float yaw = 0, pitch = 0;
         if (has_cstick) {
             circlePosition cs = { 0, 0 };
@@ -972,7 +1102,7 @@ int main(void) {
         pitch = clamp1(pitch);
 
         float t_yaw = 0, t_pitch = 0;
-        int aiming = !setup_open && !ip_open &&
+        int aiming = !setup_open && !ip_open && !video_menu_open &&
                      aim_from_touch(tp.px, tp.py, &aim_pad, &t_yaw, &t_pitch);
         if (aiming) {
             yaw = t_yaw;
@@ -980,7 +1110,7 @@ int main(void) {
         }
 
         float speed = act_held(held, ACT_SLOW) ? 0.4f : 1.0f;
-        if (act_held(held, ACT_ESTOP) || setup_open || ip_open)
+        if (act_held(held, ACT_ESTOP) || setup_open || ip_open || video_menu_open)
             fwd = strafe = yaw = pitch = 0; /* opening a screen stops the robot */
 
         if (use_stock) {
@@ -990,9 +1120,12 @@ int main(void) {
             off[4] = (int16_t)(pitch * STICK_TRAVEL * speed);  /* + = up */
             off[6] = (int16_t)(yaw * STICK_TRAVEL * speed);    /* + = clockwise */
             /* Bit 85 is a level, not an edge: hold it and the launcher keeps
-             * feeding (NOTES/14 §1.9). */
+             * feeding (NOTES/14 §1.9).  Bit 85 is the gel trigger and the only
+             * verified stock fire; the IR laser has no stock-path wire (the
+             * 3f cmdset is not relayed on 10607), so ACT_FIRE_IR is bridge-only. */
             swlink_stick_fire(&swl, off,
-                              (setup_open || ip_open) ? 0 : act_held(held, ACT_FIRE));
+                              (setup_open || ip_open || video_menu_open)
+                                  ? 0 : act_held(held, ACT_FIRE_GEL));
         } else if (session_is_active(&sess)) {
             session_keepalive(&sess, fwd * DRIVE_MAX * speed,
                               strafe * DRIVE_MAX * speed,
@@ -1008,20 +1141,23 @@ int main(void) {
             if (!setup_open && (pressed & KEY_Y))
                 swlink_arm_telemetry(&swl);
         } else if (session_is_active(&sess) && !setup_open) {
-            if (act_pressed(pressed, ACT_FIRE) && now > fire_cooldown) {
+            /* 3f/51 payload u8 (type<<4)|(count&0x0f): type 0 = gel, type 1 =
+             * IR (rm_module.py Gun.set_cmd_fire; rm_ctrl.py:1276-1280).  Both
+             * are bindings now — the IR one used to be a fixed R handler. */
+            if (act_pressed(pressed, ACT_FIRE_GEL) && now > fire_cooldown) {
                 duml_cmd_t c;
                 duml_cmd_fire(&c, 0, 1);
                 session_send(&sess, &c, 1);
                 fire_cooldown = (u32)(now + 250);
             }
-            /* Bridge-only extras, not remappable: the IR blaster and the
-             * gimbal recenter command have no stock-path equivalent. */
-            if ((pressed & KEY_R) && now > fire_cooldown) {
+            if (act_pressed(pressed, ACT_FIRE_IR) && now > fire_cooldown) {
                 duml_cmd_t c;
                 duml_cmd_fire(&c, 1, 1);
                 session_send(&sess, &c, 1);
                 fire_cooldown = (u32)(now + 250);
             }
+            /* Bridge-only extra, not remappable: the gimbal recenter command
+             * has no stock-path equivalent. */
             if ((pressed & KEY_Y) && now > recenter_at && !sess.return_center) {
                 duml_cmd_t c;
                 duml_cmd_gimbal_recenter(&c, session_next_action_id(&sess), 180, 0);
@@ -1038,6 +1174,19 @@ int main(void) {
             session_pump_rx(&sess);
         }
 
+        /* Proxy-box video: the 3DS only listens, the box pushes.  Drain a
+         * bounded number of datagrams per frame so a busy stream cannot
+         * starve the input loop; the rest waits in the socket buffer. */
+        if (video_started && video_mode == VIDEO_PROXY) {
+            uint8_t vbuf[1600];
+            for (int i = 0; i < 16; i++) {
+                int n = rm3ds_video_recv(vbuf, (int)sizeof vbuf);
+                if (n <= 0)
+                    break;
+                streambuf_feed(&vsb, vbuf, (size_t)n);
+            }
+        }
+
         /* ---- render ---- */
         C2D_TextBufClear(gbuf);
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
@@ -1046,16 +1195,27 @@ int main(void) {
         C2D_SceneBegin(scr_top);
         render_log(use_stock ? render_top_stock() : render_top());
         C2D_SceneBegin(scr_bottom);
-        if (ip_open)
+        if (video_menu_open)
+            render_video_menu();
+        else if (ip_open)
             render_ip_entry();
         else if (setup_open)
             render_setup();
         else
             render_bottom(held, aiming, yaw, pitch);
         C3D_FrameEnd(0);
+        /* Video covers the top screen only when frames are actually flowing:
+         * the blit lands after this frame's C2D HUD draw, so a stalled
+         * stream leaves the last good picture (or the HUD) up, not garbage. */
+        if (video_started && mvdvideo_take_fresh())
+            mvdvideo_blit_top();
     }
 
     link_stop_all();
+    if (video_started) {
+        mvdvideo_exit();
+        video_started = 0;
+    }
     rm3ds_net_exit();
 cleanup_netfail:
     if (irrst_up) irrstExit();
